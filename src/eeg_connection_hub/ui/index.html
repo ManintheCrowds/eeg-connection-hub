@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Mindfulness cues (local)</title>
+  <link rel="stylesheet" href="/ui/vendor/uPlot.min.css">
+  <link rel="stylesheet" href="/ui/app.css">
+  <script src="/ui/vendor/uPlot.iife.min.js" defer></script>
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <h1>Mindfulness cues</h1>
+    <p class="disclaimer">
+      Personal mindfulness cues only. These displays are not a clinical or diagnostic
+      measure and are not medical advice. Everything stays on this computer.
+    </p>
+  </header>
+
+  <section id="auth-panel" class="panel hidden" aria-labelledby="auth-title">
+    <h2 id="auth-title">Unlock this page</h2>
+    <p>This hub requires its access token. The token is sent once and kept only in a
+      browser cookie that scripts cannot read.</p>
+    <form id="auth-form" autocomplete="off">
+      <label for="auth-token">Access token</label>
+      <input id="auth-token" name="token" type="password" autocomplete="off" spellcheck="false">
+      <button type="submit">Unlock</button>
+      <span id="auth-msg" class="msg" role="status"></span>
+    </form>
+  </section>
+
+  <main id="app" class="hidden">
+    <section class="panel controls" aria-label="Session controls">
+      <label for="stream-select">Stream</label>
+      <select id="stream-select"></select>
+      <span id="conn-status" class="msg" role="status">connecting…</span>
+      <button id="sound-toggle" type="button" aria-pressed="false">Sound cue: off</button>
+      <label for="sound-kind">Sound</label>
+      <select id="sound-kind">
+        <option value="drone">soft drone</option>
+        <option value="chime">chime</option>
+      </select>
+      <button id="session-start" type="button">Start recording</button>
+      <button id="session-stop" type="button" disabled>Stop recording</button>
+      <span id="session-msg" class="msg" role="status"></span>
+    </section>
+
+    <section class="grid">
+      <div class="panel cue" aria-labelledby="cue-title">
+        <h2 id="cue-title">Eyes-closed cue</h2>
+        <svg id="orb" viewBox="0 0 200 200" width="220" height="220" role="img"
+             aria-label="Breathing orb that follows the smoothed calm cue">
+          <circle class="orb-guide" cx="100" cy="100" r="88"></circle>
+          <circle id="orb-ring" class="orb-ring" cx="100" cy="100" r="40"></circle>
+          <circle id="orb-core" class="orb-core" cx="100" cy="100" r="30"></circle>
+        </svg>
+        <p id="breath-phase" class="phase">Breathe in…</p>
+        <p id="cue-status" class="msg" role="status">Waiting for data…</p>
+        <p class="hint">Follow the orb: it grows as you breathe in and shrinks as you breathe out.
+          It glows more as the calm cue rises. The cue pauses while a blink or jaw
+          clench is detected.</p>
+      </div>
+
+      <div class="panel" aria-labelledby="live-title">
+        <h2 id="live-title">Live cues</h2>
+        <dl class="metrics">
+          <dt>Calm cue (alpha / theta)</dt>
+          <dd id="m-calm">–</dd>
+          <dt>Focus cue (beta / alpha)</dt>
+          <dd id="m-focus">–</dd>
+          <dt>Focus cue (beta / theta)</dt>
+          <dd id="m-focus-bt">–</dd>
+        </dl>
+        <h3>Band powers (relative)</h3>
+        <svg id="bands" viewBox="0 0 320 120" width="320" height="120" role="img"
+             aria-label="Relative delta, theta, alpha and beta band powers">
+          <g id="band-bars"></g>
+        </svg>
+        <p id="quality" class="msg"></p>
+      </div>
+    </section>
+
+    <section id="summary-panel" class="panel hidden" aria-labelledby="summary-title">
+      <h2 id="summary-title">Session summary: time in each personal cue</h2>
+      <p class="hint">Each recorded second is labelled by comparing it with your own
+        recent sessions on this computer. Personal cue labels only.</p>
+      <div id="summary-body"></div>
+      <h3>This session over time</h3>
+      <div id="session-chart" class="chart"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="trends-title">
+      <h2 id="trends-title">Trends across sessions</h2>
+      <p id="trends-msg" class="msg" role="status"></p>
+      <div id="trends-chart" class="chart"></div>
+      <div id="trends-table"></div>
+    </section>
+  </main>
+
+  <noscript>This page needs JavaScript. It runs entirely on this computer.</noscript>
+</body>
+</html>

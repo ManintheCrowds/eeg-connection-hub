@@ -42,9 +42,32 @@ When `--log-sessions` is set, `/sessions*` serves stored session history on the 
 - **Same front door as `/health`** — the `Host` check, `Origin` allowlist (including rejection of `null`), duplicate-header rejection, and Bearer token (when auth is active) all apply.
 - **Strict ids** — `/sessions/{id}` accepts only canonical UUIDv4 text; `..`, encoded dot segments, and other ids get HTTP 400.
 - **No mutations on GET** — only `POST` starts/stops and `DELETE` deletes. `POST` requires `Content-Type: application/json`, bodies are capped at 4 KiB, and browser mutations still need an allowed `Origin`.
-- **Response headers** — every `/sessions*` response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`.
+- **Response headers** — every `/sessions*` response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY` (and, like every HTTP response now, the Content-Security-Policy above).
 - **Storage** — directory `0700`, database and WAL/SHM files `0600`, symlinks and hard links refused; the hub exits 2 if the log directory cannot be opened safely. Logs never include tokens, session ids, or recorded metrics.
 - Without `--log-sessions`, `/sessions*` returns HTTP 503.
+
+## Mindfulness UI and browser auth
+
+- **Static shell** — `/`, `/ui/*` and `/ui/config.json` are served from an exact allowlist of
+  files bundled in the package. They contain no data and no token, so they load without
+  credentials; the `Host` and `Origin` checks still run first. `/ui/config.json` returns only
+  the WebSocket port and two booleans.
+- **Browser auth cookie** — browsers cannot set an `Authorization` header on a WebSocket, and
+  the UI never puts a token in a URL. `POST /auth` (loopback peers only, JSON body
+  `{"token": "..."}`) checks the token and sets `eeg_hub_ui=<token>; Path=/; HttpOnly;
+  SameSite=Strict`. The cookie is accepted for HTTP and WebSocket requests only from loopback
+  peers, only when no header or query token was sent, and only if it appears once. A failed
+  WebSocket auth still closes with 4401. `DELETE /auth` clears the cookie. Cookies are not
+  scoped to a port, so other services on the same loopback host name also receive this cookie;
+  run untrusted local web services under a different host name if that matters to you.
+- **Headers** — every HTTP response carries `Content-Security-Policy: default-src 'none';
+  script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*
+  ws://localhost:*; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+  plus `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+  no-referrer` and `X-Frame-Options: DENY`.
+- **Offline** — the UI loads no external resources and does not use `localStorage`,
+  `sessionStorage` or IndexedDB. `tests/test_ui_guardrails.py` checks these properties, the
+  vendored uPlot hashes, auth, headers and wheel packaging.
 
 ## Raw EEG opt-in
 

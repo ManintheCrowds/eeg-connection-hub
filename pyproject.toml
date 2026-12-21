@@ -36,7 +36,7 @@ eeg-hub = "eeg_connection_hub.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-eeg_connection_hub = ["schema_files/*.json"]
+eeg_connection_hub = ["schema_files/*.json", "ui/*.html", "ui/*.js", "ui/*.css", "ui/vendor/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

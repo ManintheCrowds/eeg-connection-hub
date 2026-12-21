@@ -8,6 +8,17 @@ from eeg_connection_hub.features import synth_features
 from eeg_connection_hub.schemas import SCHEMA_DIR, build_envelope, validate_envelope
 
 
+def check_ui_bundle() -> None:
+    """The offline mindfulness UI must ship inside the wheel."""
+    from eeg_connection_hub.ui_assets import STATIC_FILES, read_asset
+
+    for name in STATIC_FILES:
+        data = read_asset(name)
+        if not data:
+            raise SystemExit(f"wheel smoke FAILED: empty UI asset {name}")
+    print(f"wheel smoke OK: {len(STATIC_FILES)} UI assets present in installed package")
+
+
 def main() -> None:
     env = build_envelope(
         stream_id="muse-synth-1",
@@ -19,6 +30,7 @@ def main() -> None:
     print(f"package: {eeg_connection_hub.__file__}")
     print(f"schemas: {SCHEMA_DIR}")
     print("wheel smoke OK: synthetic envelope validated from installed package data")
+    check_ui_bundle()
 
 
 if __name__ == "__main__":
