@@ -185,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             session_label_prefix=args.session_label_prefix,
             allow_origins=tuple(args.allow_origins),
             allow_hosts=tuple(args.allow_hosts),
+            resolve_interval_sec=args.resolve_interval_sec,
         )
     except ValueError as exc:
         print(f"Config error: {exc}", file=sys.stderr)
