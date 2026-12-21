@@ -68,6 +68,33 @@ Local-first by default: loopback bind, no phone-home (see [PRIVACY.md](PRIVACY.m
 | `--allow-host NAME` | — | Extra `Host` header name accepted, e.g. `labpc.local` (repeatable; DNS-rebinding guard) |
 | `--enable-raw-eeg` | off | Attach clipped raw window in envelope; loopback only; never logged |
 | `--synth N` | `0` | Use N synthetic Muse streams (no hardware) |
+| `--log-sessions` | off | Enable the local session log (1 Hz band-power rollups in SQLite) and the loopback-only `/sessions` HTTP API |
+| `--log-dir PATH` | state dir | Session log directory (default `$XDG_STATE_HOME/eeg-connection-hub/sessions`, `~/.local/state/...`; `%LOCALAPPDATA%\eeg-connection-hub\sessions` on Windows). Keep it outside repos and cloud-synced folders |
+| `--session-retention-days N` | `90` | Auto-delete logged sessions older than N days (positive integer) |
+
+## Local session log (opt-in)
+
+With `--log-sessions`, the hub can record mindfulness sessions to a private local SQLite database (WAL mode, directory `0700`, files `0600`). Nothing is recorded until a session is started. Each recorded second stores the mean delta/theta/alpha/beta band powers, the alpha/theta and focus (`beta/alpha`) ratios, a signal-quality fraction, and a stale flag — never raw EEG, tokens, labels, or notes.
+
+```bash
+eeg-hub --synth 1 --log-sessions
+curl -s -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8766/sessions/start
+curl -s http://127.0.0.1:8766/sessions
+curl -s -X POST -H 'Content-Type: application/json' http://127.0.0.1:8766/sessions/<session_id>/stop
+curl -s -X DELETE http://127.0.0.1:8766/sessions/<session_id>   # one session
+curl -s -X DELETE http://127.0.0.1:8766/sessions               # purge all
+```
+
+| Route | Purpose |
+|-------|---------|
+| `GET /sessions` | List sessions |
+| `GET /sessions/{id}` | One session with its 1 Hz samples |
+| `POST /sessions/start` | Start recording (`{"stream_id": ...}`; optional when only one stream) |
+| `POST /sessions/{id}/stop` | Stop recording and flush |
+| `DELETE /sessions/{id}` | Delete one session and its samples |
+| `DELETE /sessions` | Delete all sessions |
+
+`/sessions*` is loopback-only even when `--allow-lan` is on, uses the same `Host`/`Origin`/token checks as `/health`, and returns `Cache-Control: no-store`. Sessions older than the retention window are pruned at startup and when a new session starts. Ratios are personal mindfulness cues, not clinical or diagnostic measures.
 
 ## Validation status
 

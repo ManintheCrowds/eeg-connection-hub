@@ -5,17 +5,21 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib
+import ipaddress
 import json
 import logging
 import math
+import re
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 
@@ -25,6 +29,13 @@ from eeg_connection_hub.features import features_from_buffer, synth_features, wa
 from eeg_connection_hub.lsl_discovery import DiscoveredStream, discover_muse_eeg_streams
 from eeg_connection_hub.schemas import build_envelope, validate_envelope
 from eeg_connection_hub.security import extract_token, front_door_decision, header_values
+from eeg_connection_hub.session_log import (
+    SessionConflict,
+    SessionLogError,
+    SessionLogger,
+    SessionNotFound,
+    is_uuid4,
+)
 from eeg_connection_hub.stream_mapping import (
     LiveStreamConfig,
     build_channel_mapping,
@@ -35,6 +46,35 @@ from eeg_connection_hub.stream_registry import StreamRegistry
 from eeg_connection_hub.synthetic import SyntheticInlet, make_synthetic_discovery
 
 logger = logging.getLogger(__name__)
+
+MAX_HTTP_HEADER_BYTES = 16 * 1024
+MAX_SESSION_BODY_BYTES = 4096
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
+SESSION_SECURITY_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Frame-Options", "DENY"),
+)
+
+
+def is_loopback_peer(peer: object) -> bool:
+    """True only when the TCP peer address is a loopback IP (IPv4-mapped IPv6 included)."""
+    if not isinstance(peer, tuple) or not peer:
+        return False
+    host = str(peer[0]).split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return addr.is_loopback
+
+
+def _is_sessions_path(path: str) -> bool:
+    return path == "/sessions" or path.startswith("/sessions/")
 
 
 def _ws_path_and_query(websocket: Any) -> tuple[str, dict[str, list[str]]]:
@@ -84,6 +124,10 @@ class StreamWorker:
     next_resolve_at: float = 0.0
 
 
+class SessionLogStartupError(RuntimeError):
+    """The session log could not be opened safely; the hub refuses to start."""
+
+
 class EEGConnectionHub:
     """LAN-first broker for multiple Muse LSL streams and WS subscribers."""
 
@@ -106,6 +150,13 @@ class EEGConnectionHub:
         self._t0 = time.time()
         self._next_resolve_at = 0.0  # resolve immediately on first live tick
         self._resolve_task: asyncio.Task[None] | None = None
+        self.session_logger: SessionLogger | None = None
+        self._recorded_frames: dict[str, dict[str, Any]] = {}
+        if config.log_sessions:
+            self.session_logger = SessionLogger(
+                config.log_dir or None,
+                retention_days=config.session_retention_days,
+            )
 
     def health_payload(self) -> dict[str, Any]:
         return {
@@ -404,9 +455,33 @@ class EEGConnectionHub:
                 await self._poll_worker(worker, synth=synth, stream_index=idx)
 
             stream_order = sorted(self.workers.keys())
+            self._record_sessions()
             await self._fanout()
             elapsed = time.time() - loop_start
             await asyncio.sleep(max(0.0, period - elapsed))
+
+    def _record_sessions(self) -> None:
+        """Feed each stream's latest feature frame to its active logged session (if any)."""
+        session_logger = self.session_logger
+        if session_logger is None or not session_logger.is_open:
+            return
+        now = time.time()
+        for sid, worker in self.workers.items():
+            envelope = worker.latest
+            features = envelope.get("features") if isinstance(envelope, dict) else None
+            if not isinstance(features, dict):
+                continue
+            state = self.registry.get(sid)
+            stale = bool(state.stale) if state is not None else False
+            # Count each computed frame once, even if the broadcast tick repeats it.
+            if self._recorded_frames.get(sid) is features:
+                continue
+            self._recorded_frames[sid] = features
+            try:
+                session_logger.record_frame(sid, features, stale=stale, now=now)
+            except (SessionLogError, sqlite3.Error, OSError) as exc:
+                # Never log frame contents; only the error class.
+                logger.warning("session log write failed (%s)", exc.__class__.__name__)
 
     async def _fanout(self) -> None:
         dead: list[Subscriber] = []
@@ -489,6 +564,27 @@ class EEGConnectionHub:
             if sub in self.subscribers:
                 self.subscribers.remove(sub)
 
+    @staticmethod
+    async def _send_json(
+        writer: asyncio.StreamWriter,
+        status: HTTPStatus,
+        payload: dict[str, Any],
+        *,
+        sessions: bool = False,
+        extra_headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        head = f"HTTP/1.1 {int(status)} {status.phrase}\r\nContent-Type: application/json\r\n"
+        if sessions:
+            for name, value in SESSION_SECURITY_HEADERS:
+                head += f"{name}: {value}\r\n"
+        for name, value in extra_headers:
+            head += f"{name}: {value}\r\n"
+        head += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        writer.write(head.encode("latin-1"))
+        writer.write(body)
+        await writer.drain()
+
     async def http_handler(
         self,
         reader: asyncio.StreamReader,
@@ -502,11 +598,23 @@ class EEGConnectionHub:
             parts = request_line.split()
             method = parts[0] if parts else "GET"
             path = parts[1] if len(parts) > 1 else "/"
+            raw_path = path.split("?", 1)[0]
+            is_sessions = _is_sessions_path(unquote(raw_path)) or _is_sessions_path(raw_path)
             collected: dict[str, list[str]] = {}
+            header_bytes = 0
             for _ in range(100):
                 line = await reader.readline()
                 if line in (b"\r\n", b"\n", b""):
                     break
+                header_bytes += len(line)
+                if header_bytes > MAX_HTTP_HEADER_BYTES:
+                    await self._send_json(
+                        writer,
+                        HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        {"error": "request headers too large"},
+                        sessions=is_sessions,
+                    )
+                    return
                 name, sep, value = line.decode("latin-1").partition(":")
                 if sep:
                     collected.setdefault(name.strip().lower(), []).append(value.strip())
@@ -519,14 +627,7 @@ class EEGConnectionHub:
             if decision is not None:
                 status, reason = decision
                 logger.info("rejected HTTP request: %s", reason)
-                body = json.dumps({"error": reason}).encode("utf-8")
-                writer.write(
-                    f"HTTP/1.1 {int(status)} {status.phrase}\r\nContent-Type: application/json\r\n".encode()
-                )
-                writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
-                writer.write(body)
-                await writer.drain()
-                writer.close()
+                await self._send_json(writer, status, {"error": reason}, sessions=is_sessions)
                 return
 
             headers = {name: values[0] for name, values in collected.items() if values}
@@ -537,21 +638,19 @@ class EEGConnectionHub:
             if via_query and token_required(self.config):
                 self._warn_query_token("HTTP")
             if not validate_token(self.config, token):
-                body = json.dumps({"error": "unauthorized"}).encode("utf-8")
-                writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n")
-                writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
-                writer.write(body)
-                await writer.drain()
-                writer.close()
+                await self._send_json(
+                    writer, HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, sessions=is_sessions
+                )
+                return
+
+            if is_sessions:
+                await self._handle_sessions(reader, writer, method, raw_path, collected)
                 return
 
             if method != "GET":
-                body = json.dumps({"error": "method not allowed"}).encode("utf-8")
-                writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\n")
-                writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
-                writer.write(body)
-                await writer.drain()
-                writer.close()
+                await self._send_json(
+                    writer, HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"}
+                )
                 return
 
             route = parsed.path.rstrip("/") or "/"
@@ -560,13 +659,7 @@ class EEGConnectionHub:
             elif route == "/streams":
                 payload = self.catalog_payload()
             else:
-                payload = {"error": "not found"}
-                body = json.dumps(payload).encode("utf-8")
-                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n")
-                writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
-                writer.write(body)
-                await writer.drain()
-                writer.close()
+                await self._send_json(writer, HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
 
             body = json.dumps(payload).encode("utf-8")
@@ -580,7 +673,220 @@ class EEGConnectionHub:
             except Exception:
                 pass
 
+    async def _read_body(
+        self,
+        reader: asyncio.StreamReader,
+        collected: dict[str, list[str]],
+    ) -> tuple[bytes | None, tuple[HTTPStatus, str] | None]:
+        """Read a Content-Length body (bounded). Returns (body, error)."""
+        if collected.get("transfer-encoding"):
+            return None, (HTTPStatus.BAD_REQUEST, "transfer-encoding not supported")
+        lengths = collected.get("content-length", [])
+        if len(lengths) > 1:
+            return None, (HTTPStatus.BAD_REQUEST, "duplicate content-length")
+        if not lengths:
+            return b"", None
+        if not _CONTENT_LENGTH_RE.fullmatch(lengths[0]):
+            return None, (HTTPStatus.BAD_REQUEST, "invalid content-length")
+        length = int(lengths[0])
+        if length > MAX_SESSION_BODY_BYTES:
+            return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request body too large")
+        if length == 0:
+            return b"", None
+        try:
+            body = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+            return None, (HTTPStatus.BAD_REQUEST, "incomplete request body")
+        return body, None
+
+    async def _handle_sessions(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        method: str,
+        raw_path: str,
+        collected: dict[str, list[str]],
+    ) -> None:
+        """Loopback-only historical session API. Host/Origin and token checks already ran."""
+
+        async def reply(
+            status: HTTPStatus,
+            payload: dict[str, Any],
+            extra: tuple[tuple[str, str], ...] = (),
+        ) -> None:
+            await self._send_json(writer, status, payload, sessions=True, extra_headers=extra)
+
+        # Peer check is independent of --allow-lan: history never leaves this machine.
+        if not is_loopback_peer(writer.get_extra_info("peername")):
+            logger.info("rejected /sessions request from non-loopback peer")
+            await reply(HTTPStatus.FORBIDDEN, {"error": "session history is loopback-only"})
+            return
+
+        # Route on the raw (still percent-encoded) path so %2F / %2E cannot reshape it.
+        segments = raw_path.split("/")
+        if segments[:2] != ["", "sessions"]:
+            await reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        rest = segments[2:]
+        if any(unquote(seg) in (".", "..") for seg in rest):
+            await reply(HTTPStatus.BAD_REQUEST, {"error": "invalid session id"})
+            return
+        if rest and rest[-1] == "":
+            rest = rest[:-1]  # tolerate one trailing slash
+
+        route: str
+        session_id = ""
+        if rest == []:
+            route = "collection"
+        elif rest == ["start"]:
+            route = "start"
+        elif len(rest) == 1 and is_uuid4(rest[0]):
+            route, session_id = "item", rest[0].lower()
+        elif len(rest) == 2 and rest[1] == "stop" and is_uuid4(rest[0]):
+            route, session_id = "stop", rest[0].lower()
+        elif len(rest) in (1, 2) and (len(rest) == 1 or rest[1] == "stop"):
+            await reply(HTTPStatus.BAD_REQUEST, {"error": "invalid session id"})
+            return
+        else:
+            await reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+
+        allowed = {
+            "collection": ("GET", "DELETE"),
+            "start": ("POST",),
+            "item": ("GET", "DELETE"),
+            "stop": ("POST",),
+        }[route]
+        if method not in allowed:
+            await reply(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {"error": "method not allowed"},
+                (("Allow", ", ".join(allowed)),),
+            )
+            return
+
+        body, body_error = await self._read_body(reader, collected)
+        if body_error is not None:
+            await reply(body_error[0], {"error": body_error[1]})
+            return
+
+        if method == "POST":
+            ctypes = collected.get("content-type", [])
+            media = ctypes[0].split(";", 1)[0].strip().lower() if len(ctypes) == 1 else ""
+            if media != "application/json":
+                await reply(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": "Content-Type: application/json required"},
+                )
+                return
+
+        session_logger = self.session_logger
+        if session_logger is None or not session_logger.is_open:
+            await reply(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "session logging disabled", "hint": "start the hub with --log-sessions"},
+            )
+            return
+
+        loop = asyncio.get_running_loop()
+
+        async def db(fn: Callable[..., Any], *args: Any) -> Any:
+            # Every SQLite call runs on a worker thread so a slow or locked database never
+            # stalls the event loop, live streaming, WebSocket fan-out, or /health.
+            return await loop.run_in_executor(None, functools.partial(fn, *args))
+
+        try:
+            if route == "collection" and method == "GET":
+                await reply(HTTPStatus.OK, {"sessions": await db(session_logger.list_sessions)})
+            elif route == "collection":
+                deleted, truncated = await db(session_logger.purge_all_sessions_with_status)
+                await reply(HTTPStatus.OK, {"deleted": deleted, "wal_truncated": truncated})
+            elif route == "item" and method == "GET":
+                await reply(HTTPStatus.OK, await db(session_logger.get_session, session_id))
+            elif route == "item":
+                deleted, truncated = await db(session_logger.delete_session_with_status, session_id)
+                if not deleted:
+                    raise SessionNotFound(session_id)
+                await reply(HTTPStatus.OK, {"deleted": session_id, "wal_truncated": truncated})
+            elif route == "stop":
+                await reply(HTTPStatus.OK, await db(session_logger.stop_session, session_id))
+            else:  # start
+                stream_id, error = self._start_stream_id(body or b"")
+                if error is not None:
+                    await reply(error[0], {"error": error[1]})
+                    return
+                assert stream_id is not None
+                await reply(HTTPStatus.CREATED, await db(session_logger.start_session, stream_id))
+        except SessionNotFound:
+            await reply(HTTPStatus.NOT_FOUND, {"error": "session not found"})
+        except SessionConflict as exc:
+            await reply(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" in message or "busy" in message:
+                # "database is locked" / "database is busy": retryable, not a server bug.
+                logger.warning("session log busy (%s)", exc.__class__.__name__)
+                await reply(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "session log busy", "hint": "retry shortly"},
+                    (("Retry-After", "1"),),
+                )
+            else:
+                # e.g. disk I/O error or database disk image malformed: not retryable-as-busy.
+                logger.warning("session log request failed (%s)", exc.__class__.__name__)
+                await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})
+        except (SessionLogError, sqlite3.Error, OSError) as exc:
+            logger.warning("session log request failed (%s)", exc.__class__.__name__)
+            await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})
+
+    def _start_stream_id(
+        self, body: bytes
+    ) -> tuple[str | None, tuple[HTTPStatus, str] | None]:
+        """Resolve the stream for POST /sessions/start from an optional JSON body."""
+        data: Any = {}
+        if body.strip():
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return None, (HTTPStatus.BAD_REQUEST, "invalid JSON body")
+        if not isinstance(data, dict):
+            return None, (HTTPStatus.BAD_REQUEST, "JSON body must be an object")
+        if set(data) - {"stream_id"}:
+            return None, (HTTPStatus.BAD_REQUEST, "unknown field in body")
+        stream_id = data.get("stream_id")
+        known = sorted(self.workers)
+        if stream_id is None:
+            if len(known) == 1:
+                return known[0], None
+            return None, (HTTPStatus.BAD_REQUEST, "stream_id required")
+        if not isinstance(stream_id, str) or stream_id not in self.workers:
+            return None, (HTTPStatus.NOT_FOUND, "unknown stream_id")
+        return stream_id, None
+
     async def run(self) -> None:
+        if self.session_logger is not None:
+            try:
+                await asyncio.to_thread(self.session_logger.open)
+            except (SessionLogError, sqlite3.Error, OSError) as exc:
+                detail = str(exc) if isinstance(exc, SessionLogError) else exc.__class__.__name__
+                logger.error("cannot open session log: %s", detail)
+                await asyncio.to_thread(self.session_logger.close)
+                self.session_logger = None
+                raise SessionLogStartupError(detail) from None
+            logger.info(
+                "session log enabled (loopback-only /sessions API, retention %s days)",
+                self.config.session_retention_days,
+            )
+        try:
+            await self._serve()
+        finally:
+            if self.session_logger is not None:
+                try:
+                    await asyncio.to_thread(self.session_logger.close)
+                except (SessionLogError, sqlite3.Error, OSError) as exc:
+                    logger.warning("session log close failed (%s)", exc.__class__.__name__)
+
+    async def _serve(self) -> None:
         try:
             serve = importlib.import_module("websockets.asyncio.server").serve
             process_request: Callable[..., Any] = self.process_request_new

@@ -13,3 +13,7 @@ venv/
 *.log
 .coverage
 htmlcov/
+sessions/
+*.jsonl
+*.sqlite*
+*.eeg*
