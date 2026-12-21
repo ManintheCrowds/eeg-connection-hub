@@ -35,6 +35,9 @@ class HubConfig:
     session_label_prefix: str = "participant"
     allow_origins: tuple[str, ...] = ()
     allow_hosts: tuple[str, ...] = ()
+    # Live LSL: how often to re-resolve streams (resolve blocks; keep off the broadcast tick).
+    resolve_interval_sec: float = 3.0
+    resolve_wait_sec: float = 0.5
 
     def __post_init__(self) -> None:
         for origin in self.allow_origins:
