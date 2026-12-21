@@ -19,11 +19,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import numpy as np
 
-from eeg_connection_hub.auth import token_required, validate_token
+from eeg_connection_hub.auth import secrets_compare, token_required, validate_token
 from eeg_connection_hub.config import HubConfig
 from eeg_connection_hub.features import features_from_buffer, synth_features, warming_features
 from eeg_connection_hub.lsl_discovery import DiscoveredStream, discover_muse_eeg_streams
@@ -44,18 +44,18 @@ from eeg_connection_hub.stream_mapping import (
 )
 from eeg_connection_hub.stream_registry import StreamRegistry
 from eeg_connection_hub.synthetic import SyntheticInlet, make_synthetic_discovery
+from eeg_connection_hub.ui_assets import BROWSER_SECURITY_HEADERS, STATIC_ROUTES, read_asset
 
 logger = logging.getLogger(__name__)
 
 MAX_HTTP_HEADER_BYTES = 16 * 1024
 MAX_SESSION_BODY_BYTES = 4096
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
-SESSION_SECURITY_HEADERS = (
-    ("Cache-Control", "no-store"),
-    ("X-Content-Type-Options", "nosniff"),
-    ("Referrer-Policy", "no-referrer"),
-    ("X-Frame-Options", "DENY"),
-)
+SESSION_SECURITY_HEADERS = BROWSER_SECURITY_HEADERS
+UI_COOKIE_NAME = "eeg_hub_ui"
+MAX_AUTH_BODY_BYTES = 1024
+# RFC 6265 cookie-octets except "%" (we percent-encode, so "%" never appears raw).
+_COOKIE_SAFE = "!#$&'()*+-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
 
 def is_loopback_peer(peer: object) -> bool:
@@ -71,6 +71,23 @@ def is_loopback_peer(peer: object) -> bool:
     if mapped is not None:
         addr = mapped
     return addr.is_loopback
+
+
+def cookie_value(cookie_headers: list[str], name: str) -> str | None:
+    """Return the single value of cookie ``name``, or None if absent, empty or repeated."""
+    found: list[str] = []
+    for header in cookie_headers:
+        for part in header.split(";"):
+            key, sep, value = part.strip().partition("=")
+            if sep and key.strip() == name:
+                raw = value.strip().strip('"')
+                try:
+                    found.append(unquote(raw, errors="strict"))
+                except UnicodeDecodeError:
+                    found.append("")
+    if len(found) != 1 or not found[0]:
+        return None
+    return found[0]
 
 
 def _is_sessions_path(path: str) -> bool:
@@ -98,6 +115,14 @@ def _ws_header_getter(websocket: Any) -> Callable[[str], str | None]:
     if headers is None:
         return lambda _name: None
     return lambda name: headers.get(name)
+
+
+def _ws_header_values(websocket: Any, name: str) -> list[str]:
+    """All values of a WebSocket handshake header (duplicates kept, never raises)."""
+    request = getattr(websocket, "request", None)
+    if request is not None and hasattr(request, "headers"):
+        return header_values(request.headers, name)
+    return header_values(getattr(websocket, "request_headers", None), name)
 
 
 @dataclass(eq=False)
@@ -545,6 +570,10 @@ class EEGConnectionHub:
         token, via_query = extract_token(_ws_header_getter(websocket), query)
         if via_query and token_required(self.config):
             self._warn_query_token("WebSocket")
+        if token is None and token_required(self.config):
+            cookies = _ws_header_values(websocket, "Cookie")
+            if self._cookie_authenticated(getattr(websocket, "remote_address", None), cookies):
+                token = self.config.access_token
         if not validate_token(self.config, token):
             await websocket.close(code=4401, reason="unauthorized")
             return
@@ -575,10 +604,13 @@ class EEGConnectionHub:
     ) -> None:
         body = json.dumps(payload).encode("utf-8")
         head = f"HTTP/1.1 {int(status)} {status.phrase}\r\nContent-Type: application/json\r\n"
-        if sessions:
-            for name, value in SESSION_SECURITY_HEADERS:
-                head += f"{name}: {value}\r\n"
+        sent = set()
+        for name, value in BROWSER_SECURITY_HEADERS:
+            head += f"{name}: {value}\r\n"
+            sent.add(name.lower())
         for name, value in extra_headers:
+            if name.lower() in sent:
+                continue
             head += f"{name}: {value}\r\n"
         head += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
         writer.write(head.encode("latin-1"))
@@ -632,9 +664,22 @@ class EEGConnectionHub:
 
             headers = {name: values[0] for name, values in collected.items() if values}
 
+            # The UI shell carries no data and no token, so it loads without credentials;
+            # Host/Origin checks above still apply. Data stays behind the token/cookie checks.
+            if raw_path in STATIC_ROUTES or raw_path == "/ui/config.json":
+                await self._handle_ui_static(writer, method, raw_path)
+                return
+            if raw_path == "/auth":
+                await self._handle_auth(reader, writer, method, collected)
+                return
+
             parsed = urlparse(path)
             query = parse_qs(parsed.query)
             token, via_query = extract_token(lambda name: headers.get(name.lower()), query)
+            if token is None and token_required(self.config) and self._cookie_authenticated(
+                writer.get_extra_info("peername"), collected.get("cookie", [])
+            ):
+                token = self.config.access_token
             if via_query and token_required(self.config):
                 self._warn_query_token("HTTP")
             if not validate_token(self.config, token):
@@ -662,11 +707,7 @@ class EEGConnectionHub:
                 await self._send_json(writer, HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
 
-            body = json.dumps(payload).encode("utf-8")
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
-            writer.write(f"Content-Length: {len(body)}\r\n\r\n".encode())
-            writer.write(body)
-            await writer.drain()
+            await self._send_json(writer, HTTPStatus.OK, payload)
         finally:
             try:
                 writer.close()
@@ -838,6 +879,135 @@ class EEGConnectionHub:
         except (SessionLogError, sqlite3.Error, OSError) as exc:
             logger.warning("session log request failed (%s)", exc.__class__.__name__)
             await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})
+
+    def _cookie_authenticated(self, peer: object, cookie_headers: list[str]) -> bool:
+        """True when a loopback browser presents the UI cookie set by POST /auth."""
+        if not self.config.access_token or not is_loopback_peer(peer):
+            return False
+        value = cookie_value(cookie_headers, UI_COOKIE_NAME)
+        return value is not None and secrets_compare(value, self.config.access_token)
+
+    @staticmethod
+    async def _send_bytes(
+        writer: asyncio.StreamWriter,
+        status: HTTPStatus,
+        body: bytes,
+        content_type: str,
+        extra_headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        head = f"HTTP/1.1 {int(status)} {status.phrase}\r\nContent-Type: {content_type}\r\n"
+        for name, value in BROWSER_SECURITY_HEADERS:
+            head += f"{name}: {value}\r\n"
+        for name, value in extra_headers:
+            head += f"{name}: {value}\r\n"
+        head += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        writer.write(head.encode("latin-1"))
+        writer.write(body)
+        await writer.drain()
+
+    async def _handle_ui_static(self, writer: asyncio.StreamWriter, method: str, raw_path: str) -> None:
+        if method not in ("GET", "HEAD"):
+            await self._send_json(
+                writer,
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {"error": "method not allowed"},
+                extra_headers=(("Allow", "GET, HEAD"),),
+            )
+            return
+        if raw_path == "/ui/config.json":
+            # Only what the page needs to find the WebSocket. Never the token.
+            payload = {
+                "ws_port": self.config.ws_port,
+                "auth_required": token_required(self.config),
+                "session_logging": self.session_logger is not None,
+            }
+            body = json.dumps(payload).encode("utf-8")
+            ctype = "application/json"
+        else:
+            name, ctype = STATIC_ROUTES[raw_path]
+            try:
+                body = read_asset(name)
+            except (FileNotFoundError, OSError):
+                await self._send_json(writer, HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+        if method == "HEAD":
+            # Report the real length without a body.
+            head = f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n"
+            for hname, hvalue in BROWSER_SECURITY_HEADERS:
+                head += f"{hname}: {hvalue}\r\n"
+            head += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            writer.write(head.encode("latin-1"))
+            await writer.drain()
+            return
+        await self._send_bytes(writer, HTTPStatus.OK, body, ctype)
+
+    async def _handle_auth(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        method: str,
+        collected: dict[str, list[str]],
+    ) -> None:
+        """POST /auth: exchange the access token for an HttpOnly SameSite=Strict cookie.
+
+        Loopback peers only. The token travels in a JSON body, never in the URL, and the
+        cookie is unreadable by page scripts. DELETE /auth clears the cookie.
+        """
+
+        async def reply(
+            status: HTTPStatus,
+            payload: dict[str, Any],
+            extra: tuple[tuple[str, str], ...] = (),
+        ) -> None:
+            await self._send_json(writer, status, payload, extra_headers=extra)
+
+        if not is_loopback_peer(writer.get_extra_info("peername")):
+            logger.info("rejected /auth request from non-loopback peer")
+            await reply(HTTPStatus.FORBIDDEN, {"error": "auth is loopback-only"})
+            return
+        if method not in ("POST", "DELETE"):
+            await reply(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {"error": "method not allowed"},
+                (("Allow", "POST, DELETE"),),
+            )
+            return
+        clear_cookie = f"{UI_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        if method == "DELETE":
+            await reply(HTTPStatus.OK, {"authenticated": False}, (("Set-Cookie", clear_cookie),))
+            return
+        body, body_error = await self._read_body(reader, collected)
+        if body_error is not None:
+            await reply(body_error[0], {"error": body_error[1]})
+            return
+        if body is not None and len(body) > MAX_AUTH_BODY_BYTES:
+            await reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
+            return
+        ctypes = collected.get("content-type", [])
+        media = ctypes[0].split(";", 1)[0].strip().lower() if len(ctypes) == 1 else ""
+        if media != "application/json":
+            await reply(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {"error": "Content-Type: application/json required"},
+            )
+            return
+        try:
+            data = json.loads((body or b"").decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            await reply(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+            return
+        if not isinstance(data, dict) or set(data) != {"token"} or not isinstance(data["token"], str):
+            await reply(HTTPStatus.BAD_REQUEST, {"error": "body must be an object with a string token"})
+            return
+        if not token_required(self.config):
+            await reply(HTTPStatus.OK, {"authenticated": True, "auth_required": False})
+            return
+        expected = self.config.access_token
+        if not expected or not secrets_compare(data["token"], expected):
+            await reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, (("Set-Cookie", clear_cookie),))
+            return
+        cookie = f"{UI_COOKIE_NAME}={quote(expected, safe=_COOKIE_SAFE)}; Path=/; HttpOnly; SameSite=Strict"
+        await reply(HTTPStatus.OK, {"authenticated": True, "auth_required": True}, (("Set-Cookie", cookie),))
 
     def _start_stream_id(
         self, body: bytes

@@ -96,6 +96,25 @@ curl -s -X DELETE http://127.0.0.1:8766/sessions               # purge all
 
 `/sessions*` is loopback-only even when `--allow-lan` is on, uses the same `Host`/`Origin`/token checks as `/health`, and returns `Cache-Control: no-store`. Sessions older than the retention window are pruned at startup and when a new session starts. Ratios are personal mindfulness cues, not clinical or diagnostic measures.
 
+## Mindfulness UI (local)
+
+Open `http://127.0.0.1:8766/` (the HTTP port) in a browser on the same computer. The page is a
+zero-build, zero-CDN static bundle shipped inside the package (`eeg_connection_hub/ui/`), so it
+works offline. It shows:
+
+- an eyes-closed cue: an SVG breathing orb driven by an EMA-smoothed calm cue (alpha/theta),
+  plus an optional soft Web Audio drone or chime. The cue pauses while a blink, jaw clench or
+  weak signal is flagged as an artifact;
+- live cues: calm cue (alpha/theta), focus cue (beta/alpha and beta/theta), and the four
+  relative band powers;
+- with `--log-sessions`: start/stop recording, a post-session time-in-state summary, and trends
+  across sessions drawn with vendored uPlot 1.6.32 (see `ui/vendor/VENDOR.md`).
+
+Every label is a personal mindfulness cue for your own reflection, never a clinical or
+diagnostic measure. When the hub requires an access token (`--allow-lan`), the page asks for it
+once and exchanges it at `POST /auth` for an `HttpOnly; SameSite=Strict` cookie that only works
+from this computer. The page never stores tokens or session data in the browser.
+
 ## Validation status
 
 - Unit and integration tests pass against **synthetic** LSL-equivalent sources.
