@@ -56,6 +56,10 @@ class HubConfig:
             raise ValueError("feature_hz must be positive")
         if self.window_sec <= 0:
             raise ValueError("window_sec must be positive")
+        if self.resolve_interval_sec <= 0:
+            raise ValueError("resolve_interval_sec must be positive")
+        if self.resolve_wait_sec <= 0 or self.resolve_wait_sec > 0.5:
+            raise ValueError("resolve_wait_sec must be in (0, 0.5]")
 
     @property
     def bind_all(self) -> bool:

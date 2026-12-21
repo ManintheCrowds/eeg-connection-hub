@@ -137,6 +137,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="participant",
         dest="session_label_prefix",
     )
+    parser.add_argument(
+        "--resolve-interval",
+        type=float,
+        default=3.0,
+        dest="resolve_interval_sec",
+        help="Seconds between live LSL resolve passes (default 3.0)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser
 
