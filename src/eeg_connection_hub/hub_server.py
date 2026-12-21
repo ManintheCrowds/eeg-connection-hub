@@ -822,13 +822,19 @@ class EEGConnectionHub:
         except SessionConflict as exc:
             await reply(HTTPStatus.CONFLICT, {"error": str(exc)})
         except sqlite3.OperationalError as exc:
-            # e.g. "database is locked" / "database is busy": retryable, not a server bug.
-            logger.warning("session log busy (%s)", exc.__class__.__name__)
-            await reply(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"error": "session log busy", "hint": "retry shortly"},
-                (("Retry-After", "1"),),
-            )
+            message = str(exc).lower()
+            if "locked" in message or "busy" in message:
+                # "database is locked" / "database is busy": retryable, not a server bug.
+                logger.warning("session log busy (%s)", exc.__class__.__name__)
+                await reply(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "session log busy", "hint": "retry shortly"},
+                    (("Retry-After", "1"),),
+                )
+            else:
+                # e.g. disk I/O error or database disk image malformed: not retryable-as-busy.
+                logger.warning("session log request failed (%s)", exc.__class__.__name__)
+                await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})
         except (SessionLogError, sqlite3.Error, OSError) as exc:
             logger.warning("session log request failed (%s)", exc.__class__.__name__)
             await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})

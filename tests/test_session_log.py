@@ -583,7 +583,8 @@ async def _http(
     if body is not None:
         if content_type is not None:
             req += f"Content-Type: {content_type}\r\n"
-        req += f"Content-Length: {len(body.encode())}\r\n"
+        if "content-length:" not in extra.lower():
+            req += f"Content-Length: {len(body.encode())}\r\n"
     req += extra + "\r\n" + (body or "")
     try:
         writer.write(req.encode("latin-1"))
@@ -1178,12 +1179,186 @@ async def test_http_delete_reports_wal_truncated_false_with_reader(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cl", ["+2", " 2", "2 ", "2_0", "²", "-1", "0x2"])
+# NB: HTTP header values are stripped of surrounding whitespace before parsing, so " 2" is "2".
+@pytest.mark.parametrize("cl", ["+2", "2_0", "²", "-1", "0x2", "2a", ""])
 async def test_http_strict_content_length(tmp_path: Path, cl: str) -> None:
     cfg = _cfg(tmp_path)
     async with running(cfg):
-        status, headers, _ = await _http(
+        status, headers, payload = await _http(
             cfg.http_port, "POST", "/sessions/start", body="{}", extra=f"Content-Length: {cl}\r\n"
         )
         assert status == 400, (cl, status)
+        assert payload == {"error": "invalid content-length"}, payload
+        _assert_secure(headers)
+    # A single well-formed Content-Length still works through the same path.
+    async with running(_cfg(tmp_path / "ok")) as hub:
+        status, _, _ = await _http(hub.config.http_port, "POST", "/sessions/start", body="{}")
+        assert status == 201
+
+
+# --------------------------------------------------------------------------- round 3 regressions
+
+
+def _queue_rollups(logger: SessionLogger, clock: FakeClock, stream: str, seconds: int = 2) -> None:
+    """Record enough 10 Hz frames to finish ``seconds`` rollups (which stay queued while locked)."""
+    t0 = clock.t
+    for i in range(seconds * 10 + 5):
+        clock.t = t0 + i * 0.1
+        logger.record_frame(stream, _frame(), now=clock.t)
+
+
+class _WriteLock:
+    def __init__(self, directory: Path) -> None:
+        self.conn = sqlite3.connect(directory / "sessions.sqlite3", isolation_level=None, timeout=1.0)
+
+    def __enter__(self) -> _WriteLock:
+        self.conn.execute("BEGIN IMMEDIATE")
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            self.conn.execute("ROLLBACK")
+        self.conn.close()
+
+
+def test_failed_delete_under_lock_keeps_active_session_and_queue(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    clock = FakeClock()
+    logger = SessionLogger(directory, clock=clock)
+    logger.open()
+    try:
+        sid = logger.start_session("s")["session_id"]
+        with _WriteLock(directory):
+            _queue_rollups(logger, clock, "s")
+            queued = logger.pending_rows
+            assert queued >= 2
+            with pytest.raises(sqlite3.OperationalError):
+                logger.delete_session_with_status(sid)
+            assert logger.active_session_ids() == [sid]
+            assert logger.pending_rows == queued
+        logger.stop_session(sid)
+        got = logger.get_session(sid)
+        assert got["ended_at"] is not None and got["recording"] is False
+        assert len(got["samples"]) >= queued
+        assert logger.pending_rows == 0
+    finally:
+        logger.close()
+
+
+def test_failed_purge_under_lock_keeps_active_session_and_queue(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    clock = FakeClock()
+    logger = SessionLogger(directory, clock=clock)
+    logger.open()
+    try:
+        sid = logger.start_session("s")["session_id"]
+        with _WriteLock(directory):
+            _queue_rollups(logger, clock, "s")
+            queued = logger.pending_rows
+            assert queued >= 2
+            with pytest.raises(sqlite3.OperationalError):
+                logger.purge_all_sessions_with_status()
+            assert logger.active_session_ids() == [sid]
+            assert logger.pending_rows == queued
+        logger.stop_session(sid)
+        got = logger.get_session(sid)
+        assert got["ended_at"] is not None
+        assert len(got["samples"]) >= queued
+    finally:
+        logger.close()
+
+
+async def _wait_samples(logger: SessionLogger, sid: str, minimum: int, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while True:
+        n = len(logger.get_session(sid)["samples"])
+        if n >= minimum or time.monotonic() > deadline:
+            return n
+        await asyncio.sleep(0.1)
+
+
+@pytest.mark.asyncio
+async def test_http_failed_delete_under_lock_keeps_recording(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    cfg = _cfg(tmp_path)
+    async with running(cfg) as hub:
+        port = cfg.http_port
+        logger = hub.session_logger
+        assert logger is not None
+        sid = await _start(port)
+        with _WriteLock(directory):
+            await asyncio.sleep(2.6)  # let the hub queue a couple of 1 Hz rollups
+            queued = logger.pending_rows
+            assert queued >= 1
+            for method, path in (("DELETE", f"/sessions/{sid}"), ("DELETE", "/sessions")):
+                status, headers, payload = await _http(port, method, path)
+                assert status == 503, (method, path, status, payload)
+                assert payload["error"] == "session log busy"
+                _assert_secure(headers)
+                assert logger.active_session_ids() == [sid]
+                assert logger.pending_rows >= queued
+            status, _, payload = await _http(port, "GET", f"/sessions/{sid}")
+            assert status == 200 and payload["recording"] is True and payload["ended_at"] is None
+        # Lock released: the queued rollups are written by the background writer.
+        assert await _wait_samples(logger, sid, queued) >= queued
+        status, _, payload = await _http(port, "POST", f"/sessions/{sid}/stop", body="")
+        assert status == 200 and payload["ended_at"] is not None
+        status, _, payload = await _http(port, "GET", f"/sessions/{sid}")
+        assert payload["recording"] is False and len(payload["samples"]) >= queued
+
+
+def test_unknown_user_tilde_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    bad = "~eeg_hub_no_such_user_xyz/state"
+    monkeypatch.setenv("XDG_STATE_HOME", bad)
+    monkeypatch.setenv("LOCALAPPDATA", bad)
+    result = default_log_dir()
+    assert result.is_absolute()
+    assert "eeg_hub_no_such_user_xyz" not in str(result)
+    assert str(tmp_path / "home") in str(result)
+    with pytest.raises(SessionLogError):
+        SessionLogger("~eeg_hub_no_such_user_xyz/sessions")
+    assert cli.main(["--synth", "1", "--log-sessions", "--log-dir", "~eeg_hub_no_such_user_xyz/s"]) == 2
+
+
+def test_cli_unknown_user_xdg_state_home_does_not_crash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # default_log_dir falls back, so the env value must not raise.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", "~eeg_hub_no_such_user_xyz/s")
+    monkeypatch.setenv("LOCALAPPDATA", "~eeg_hub_no_such_user_xyz/s")
+    logger = SessionLogger("")
+    logger.open()
+    logger.close()
+    assert logger.db_path.exists()
+    assert "eeg_hub_no_such_user_xyz" not in str(logger.db_path)
+
+
+@pytest.mark.asyncio
+async def test_http_non_busy_operational_error_returns_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _cfg(tmp_path)
+    async with running(cfg) as hub:
+        logger = hub.session_logger
+        assert logger is not None
+
+        def disk_io(*_a: object, **_k: object) -> object:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(logger, "list_sessions", disk_io)
+        status, headers, payload = await _http(cfg.http_port, "GET", "/sessions")
+        assert status == 500 and payload == {"error": "session log unavailable"}
+        assert "retry-after" not in headers
+        _assert_secure(headers)
+
+        def locked(*_a: object, **_k: object) -> object:
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(logger, "list_sessions", locked)
+        status, headers, payload = await _http(cfg.http_port, "GET", "/sessions")
+        assert status == 503 and payload["error"] == "session log busy"
+        assert headers.get("retry-after") == "1"
         _assert_secure(headers)

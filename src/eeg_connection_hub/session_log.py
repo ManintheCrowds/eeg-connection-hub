@@ -83,6 +83,14 @@ def is_uuid4(value: str) -> bool:
     return bool(_UUID4_RE.match(value)) and str(uuid.UUID(value)) == value.lower()
 
 
+def _expanduser(path: str) -> Path:
+    """Expand ``~`` / ``~user``; raise SessionLogError instead of RuntimeError for unknown users."""
+    try:
+        return Path(path).expanduser()
+    except RuntimeError as exc:
+        raise SessionLogError("cannot expand '~' in the session log path (unknown user or no home)") from exc
+
+
 def default_log_dir() -> Path:
     """`$XDG_STATE_HOME` (POSIX) or `%LOCALAPPDATA%` (Windows), else the usual fallback.
 
@@ -92,11 +100,18 @@ def default_log_dir() -> Path:
     if sys.platform == "win32":
         raw = os.environ.get("LOCALAPPDATA", "").strip()
         fallback = Path.home() / "AppData" / "Local"
-        base = Path(raw) if raw else fallback
+        try:
+            base = Path(raw).expanduser() if raw else fallback
+        except RuntimeError:
+            base = fallback
     else:
         raw = os.environ.get("XDG_STATE_HOME", "").strip()
         fallback = Path.home() / ".local" / "state"
-        base = Path(raw).expanduser() if raw else fallback
+        try:
+            base = Path(raw).expanduser() if raw else fallback
+        except RuntimeError:
+            # e.g. ~unknownuser: treat as invalid and use the home default.
+            base = fallback
     if not base.is_absolute():
         base = fallback
     return base / "eeg-connection-hub" / "sessions"
@@ -290,7 +305,7 @@ class SessionLogger:
         if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days <= 0:
             raise ValueError("session_retention_days must be a positive integer")
         self.retention_days = retention_days
-        self.directory = Path(log_dir).expanduser() if log_dir else default_log_dir()
+        self.directory = _expanduser(str(log_dir)) if log_dir else default_log_dir()
         if log_dir and not self.directory.is_absolute():
             raise SessionLogError("session log directory must be an absolute path")
         self.db_path = self.directory / DB_FILENAME
@@ -419,7 +434,9 @@ class SessionLogger:
                         return
                     item = self._pending[0]
                 try:
-                    self._insert_row(*item)
+                    # Never wait in the busy handler here: holding _db_lock through a busy wait
+                    # would delay DELETE / GET requests queued behind the writer.
+                    self._insert_row(*item, wait=False)
                 except sqlite3.IntegrityError:
                     pass  # session was deleted meanwhile; drop the row
                 except sqlite3.OperationalError:
@@ -428,9 +445,16 @@ class SessionLogger:
                     if self._pending and self._pending[0] == item:
                         self._pending.popleft()
 
-    def _insert_row(self, session_id: str, row: tuple[Any, ...]) -> None:
+    def _insert_row(self, session_id: str, row: tuple[Any, ...], *, wait: bool = True) -> None:
         conn = self._db()
-        conn.execute("BEGIN IMMEDIATE")
+        if not wait:
+            conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            if not wait:
+                conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_SEC * 1000)}")
+            raise
         try:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO band_samples (session_id, ts, delta, theta, alpha, beta, "
@@ -450,6 +474,9 @@ class SessionLogger:
             except sqlite3.Error:
                 pass
             raise
+        finally:
+            if not wait:
+                conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_SEC * 1000)}")
 
     def _queue_bucket_locked(self, active: _Active) -> None:
         """Move the finished bucket of ``active`` to the pending queue. Caller holds ``_lock``."""
@@ -705,14 +732,16 @@ class SessionLogger:
         """Delete one session. Returns ``(deleted, wal_truncated)``."""
         with self._db_lock:
             conn = self._db()
+            # Delete in SQLite FIRST. If it fails (e.g. database is locked), in-memory state is
+            # untouched, so the active session keeps recording and its queued rollups survive.
+            cur = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            deleted = cur.rowcount > 0
             with self._lock:
                 active = self._active_by_id_locked(session_id)
                 if active is not None:
                     active.bucket = None
                     self._active.pop(active.stream_id, None)
                 self._drop_pending_locked(session_id)
-            cur = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            deleted = cur.rowcount > 0
             truncated = self._after_delete_checkpoint()
             return deleted, truncated
 
@@ -723,12 +752,22 @@ class SessionLogger:
         """Delete every session. Returns ``(deleted_count, wal_truncated)``."""
         with self._db_lock:
             conn = self._db()
+            # Delete in SQLite FIRST (single transaction); only clear memory after it commits.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM sessions")
+                count = max(0, cur.rowcount)
+                conn.execute("DELETE FROM band_samples")  # belt and braces if FK were ever off
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
             with self._lock:
                 self._active.clear()
                 self._drop_pending_locked(None)
-            cur = conn.execute("DELETE FROM sessions")
-            count = max(0, cur.rowcount)
-            conn.execute("DELETE FROM band_samples")  # belt and braces if FK were ever off
             truncated = self._after_delete_checkpoint()
             return count, truncated
 

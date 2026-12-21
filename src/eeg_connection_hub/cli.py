@@ -187,7 +187,16 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.log_dir and not Path(args.log_dir).expanduser().is_absolute():
+    try:
+        log_dir_expanded = Path(args.log_dir).expanduser() if args.log_dir else None
+    except RuntimeError:
+        print(
+            "Config error: --log-dir contains '~' for an unknown user or no home directory could be "
+            "determined; use an absolute path.",
+            file=sys.stderr,
+        )
+        return 2
+    if log_dir_expanded is not None and not log_dir_expanded.is_absolute():
         print(
             "Config error: --log-dir must be an absolute path (a relative path would depend on the "
             "current directory and could land inside a repository).",
