@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib
 import ipaddress
 import json
 import logging
 import math
+import re
 import sqlite3
 import time
 from collections import deque
@@ -47,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 MAX_HTTP_HEADER_BYTES = 16 * 1024
 MAX_SESSION_BODY_BYTES = 4096
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
 SESSION_SECURITY_HEADERS = (
     ("Cache-Control", "no-store"),
     ("X-Content-Type-Options", "nosniff"),
@@ -683,12 +686,9 @@ class EEGConnectionHub:
             return None, (HTTPStatus.BAD_REQUEST, "duplicate content-length")
         if not lengths:
             return b"", None
-        try:
-            length = int(lengths[0])
-        except ValueError:
+        if not _CONTENT_LENGTH_RE.fullmatch(lengths[0]):
             return None, (HTTPStatus.BAD_REQUEST, "invalid content-length")
-        if length < 0:
-            return None, (HTTPStatus.BAD_REQUEST, "invalid content-length")
+        length = int(lengths[0])
         if length > MAX_SESSION_BODY_BYTES:
             return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request body too large")
         if length == 0:
@@ -788,31 +788,47 @@ class EEGConnectionHub:
             )
             return
 
+        loop = asyncio.get_running_loop()
+
+        async def db(fn: Callable[..., Any], *args: Any) -> Any:
+            # Every SQLite call runs on a worker thread so a slow or locked database never
+            # stalls the event loop, live streaming, WebSocket fan-out, or /health.
+            return await loop.run_in_executor(None, functools.partial(fn, *args))
+
         try:
             if route == "collection" and method == "GET":
-                await reply(HTTPStatus.OK, {"sessions": session_logger.list_sessions()})
+                await reply(HTTPStatus.OK, {"sessions": await db(session_logger.list_sessions)})
             elif route == "collection":
-                deleted = session_logger.purge_all_sessions()
-                await reply(HTTPStatus.OK, {"deleted": deleted})
+                deleted, truncated = await db(session_logger.purge_all_sessions_with_status)
+                await reply(HTTPStatus.OK, {"deleted": deleted, "wal_truncated": truncated})
             elif route == "item" and method == "GET":
-                await reply(HTTPStatus.OK, session_logger.get_session(session_id))
+                await reply(HTTPStatus.OK, await db(session_logger.get_session, session_id))
             elif route == "item":
-                if not session_logger.delete_session(session_id):
+                deleted, truncated = await db(session_logger.delete_session_with_status, session_id)
+                if not deleted:
                     raise SessionNotFound(session_id)
-                await reply(HTTPStatus.OK, {"deleted": session_id})
+                await reply(HTTPStatus.OK, {"deleted": session_id, "wal_truncated": truncated})
             elif route == "stop":
-                await reply(HTTPStatus.OK, session_logger.stop_session(session_id))
+                await reply(HTTPStatus.OK, await db(session_logger.stop_session, session_id))
             else:  # start
                 stream_id, error = self._start_stream_id(body or b"")
                 if error is not None:
                     await reply(error[0], {"error": error[1]})
                     return
                 assert stream_id is not None
-                await reply(HTTPStatus.CREATED, session_logger.start_session(stream_id))
+                await reply(HTTPStatus.CREATED, await db(session_logger.start_session, stream_id))
         except SessionNotFound:
             await reply(HTTPStatus.NOT_FOUND, {"error": "session not found"})
         except SessionConflict as exc:
             await reply(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except sqlite3.OperationalError as exc:
+            # e.g. "database is locked" / "database is busy": retryable, not a server bug.
+            logger.warning("session log busy (%s)", exc.__class__.__name__)
+            await reply(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "session log busy", "hint": "retry shortly"},
+                (("Retry-After", "1"),),
+            )
         except (SessionLogError, sqlite3.Error, OSError) as exc:
             logger.warning("session log request failed (%s)", exc.__class__.__name__)
             await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})
@@ -844,11 +860,11 @@ class EEGConnectionHub:
     async def run(self) -> None:
         if self.session_logger is not None:
             try:
-                self.session_logger.open()
+                await asyncio.to_thread(self.session_logger.open)
             except (SessionLogError, sqlite3.Error, OSError) as exc:
                 detail = str(exc) if isinstance(exc, SessionLogError) else exc.__class__.__name__
                 logger.error("cannot open session log: %s", detail)
-                self.session_logger.close()
+                await asyncio.to_thread(self.session_logger.close)
                 self.session_logger = None
                 raise SessionLogStartupError(detail) from None
             logger.info(
@@ -860,7 +876,7 @@ class EEGConnectionHub:
         finally:
             if self.session_logger is not None:
                 try:
-                    self.session_logger.close()
+                    await asyncio.to_thread(self.session_logger.close)
                 except (SessionLogError, sqlite3.Error, OSError) as exc:
                     logger.warning("session log close failed (%s)", exc.__class__.__name__)
 

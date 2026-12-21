@@ -9,6 +9,7 @@ import os
 import socket
 import sqlite3
 import stat
+import struct
 import sys
 import time
 import uuid
@@ -378,6 +379,8 @@ def test_raw_eeg_never_persisted(tmp_path: Path) -> None:
         logger.stop_session(session["session_id"])
         blob = _raw_scan(directory)
         assert b"123.4567" not in blob
+        assert struct.pack(">d", marker) not in blob  # SQLite REAL is an 8-byte big-endian double
+        assert struct.pack("<d", marker) not in blob
         assert b"raw_eeg" not in blob
         assert b"participant-secret-label" not in blob
         assert "raw_eeg" not in json.dumps(logger.get_session(session["session_id"]))
@@ -582,10 +585,12 @@ async def _http(
             req += f"Content-Type: {content_type}\r\n"
         req += f"Content-Length: {len(body.encode())}\r\n"
     req += extra + "\r\n" + (body or "")
-    writer.write(req.encode("latin-1"))
-    await writer.drain()
-    data = await asyncio.wait_for(reader.read(1 << 20), timeout=5.0)
-    writer.close()
+    try:
+        writer.write(req.encode("latin-1"))
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(1 << 20), timeout=5.0)
+    finally:
+        writer.close()  # never leave a connection open (it would stall hub shutdown)
     head, _, payload = data.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     status = int(lines[0].split(" ")[1])
@@ -657,7 +662,7 @@ async def test_http_session_lifecycle(tmp_path: Path) -> None:
         assert payload["sample_count"] == count  # stopped sessions record nothing
 
         status, headers, payload = await _http(port, "DELETE", f"/sessions/{sid}")
-        assert status == 200 and payload == {"deleted": sid}
+        assert status == 200 and payload == {"deleted": sid, "wal_truncated": True}
         _assert_secure(headers)
         status, _, _ = await _http(port, "GET", f"/sessions/{sid}")
         assert status == 404
@@ -667,7 +672,7 @@ async def test_http_session_lifecycle(tmp_path: Path) -> None:
         await _start(port)
         await _http(port, "POST", "/sessions/start", body="{}")  # 409 below; ignore
         status, headers, payload = await _http(port, "DELETE", "/sessions")
-        assert status == 200 and payload["deleted"] >= 1
+        assert status == 200 and payload["deleted"] >= 1 and payload["wal_truncated"] is True
         _assert_secure(headers)
         status, _, payload = await _http(port, "GET", "/sessions")
         assert payload == {"sessions": []}
@@ -924,6 +929,7 @@ async def test_raw_eeg_enabled_still_not_persisted(tmp_path: Path) -> None:
         assert "98.7654" not in json.dumps(payload)
     blob = b"".join(p.read_bytes() for p in directory.iterdir() if p.is_file())
     assert b"raw_eeg" not in blob and b"98.7654" not in blob
+    assert struct.pack(">d", 98.7654) not in blob and struct.pack("<d", 98.7654) not in blob
 
 
 @pytest.mark.asyncio
@@ -958,3 +964,226 @@ async def test_session_metrics_and_tokens_not_logged(
     assert TOKEN not in text
     assert sid not in text
     assert "alpha_theta_ratio" not in text
+
+# --------------------------------------------------------------------------- round 2 regressions
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+
+
+def test_symlinked_parent_directory_rejected(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    (real / "sessions").mkdir(parents=True)
+    plink = tmp_path / "plink"
+    _symlink_or_skip(plink, real)
+    with pytest.raises(SessionLogError):
+        SessionLogger(plink / "sessions").open()
+    assert not (real / "sessions" / "sessions.sqlite3").exists()
+
+
+def test_symlinked_grandparent_directory_rejected(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    plink = tmp_path / "plink"
+    _symlink_or_skip(plink, real)
+    with pytest.raises(SessionLogError):
+        SessionLogger(plink / "a" / "b" / "sessions").open()
+    assert not (real / "a").exists()
+
+
+def test_symlinked_xdg_state_home_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    real = tmp_path / "realstate"
+    real.mkdir()
+    link = tmp_path / "statelink"
+    _symlink_or_skip(link, real)
+    monkeypatch.setenv("XDG_STATE_HOME", str(link))
+    monkeypatch.setenv("LOCALAPPDATA", str(link))
+    with pytest.raises(SessionLogError):
+        SessionLogger("").open()
+    assert not list(real.rglob("sessions.sqlite3"))
+
+
+@pytest.mark.parametrize("value", ["relstate", "./state", "state/sub"])
+def test_relative_state_env_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", value)
+    monkeypatch.setenv("LOCALAPPDATA", value)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    result = default_log_dir()
+    assert result.is_absolute()
+    assert str(tmp_path / "home") in str(result)
+
+
+def test_relative_log_dir_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SessionLogError):
+        SessionLogger("relative/sessions")
+    assert cli.main(["--synth", "1", "--log-sessions", "--log-dir", "relative/sessions"]) == 2
+    assert not (tmp_path / "relative").exists()
+
+
+def test_record_frame_does_not_block_when_db_locked(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    clock = FakeClock()
+    logger = SessionLogger(directory, clock=clock)
+    logger.open()
+    other = sqlite3.connect(directory / "sessions.sqlite3", isolation_level=None)
+    try:
+        t0 = clock.t
+        sid = logger.start_session("s")["session_id"]
+        other.execute("BEGIN IMMEDIATE")
+        start = time.monotonic()
+        for i in range(30):  # 3 s of 10 Hz frames -> 2 finished buckets queued
+            clock.t = t0 + i * 0.1
+            logger.record_frame("s", _frame(), now=clock.t)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5, elapsed
+        assert logger.pending_rows >= 2
+        other.execute("ROLLBACK")
+        clock.t = t0 + 3.0
+        logger.stop_session(sid)
+        assert len(logger.get_session(sid)["samples"]) == 3
+        assert logger.pending_rows == 0
+    finally:
+        other.close()
+        logger.close()
+
+
+def test_delete_with_concurrent_reader_reports_wal_not_truncated(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    clock = FakeClock()
+    logger = SessionLogger(directory, clock=clock)
+    logger.open()
+    reader = sqlite3.connect(directory / "sessions.sqlite3", isolation_level=None)
+    try:
+        a = _seed(logger, clock, "a")
+        b = _seed(logger, clock, "b")
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM sessions").fetchall()  # hold a read snapshot
+        deleted, truncated = logger.delete_session_with_status(a)
+        assert deleted is True and truncated is False
+        count, truncated = logger.purge_all_sessions_with_status()
+        assert count == 1 and truncated is False
+        assert b  # seeded
+        reader.execute("ROLLBACK")
+        reader.close()
+        deadline = time.monotonic() + 5.0
+        wal = directory / "sessions.sqlite3-wal"
+        while time.monotonic() < deadline:
+            if ((not wal.exists()) or wal.stat().st_size == 0) and a.encode() not in _raw_scan(directory):
+                break
+            time.sleep(0.1)
+        assert (not wal.exists()) or wal.stat().st_size == 0
+        assert a.encode() not in _raw_scan(directory)
+        assert b.encode() not in _raw_scan(directory)
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            reader.close()
+        logger.close()
+
+
+def test_delete_without_reader_reports_wal_truncated(tmp_path: Path) -> None:
+    clock = FakeClock()
+    logger = SessionLogger(tmp_path / "sessions", clock=clock)
+    logger.open()
+    try:
+        a = _seed(logger, clock, "a")
+        assert logger.delete_session_with_status(a) == (True, True)
+        assert logger.purge_all_sessions_with_status() == (0, True)
+    finally:
+        logger.close()
+
+
+@pytest.mark.asyncio
+async def test_http_locked_db_returns_503_and_health_stays_fast(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    cfg = _cfg(tmp_path)
+    async with running(cfg):
+        port = cfg.http_port
+        other = sqlite3.connect(directory / "sessions.sqlite3", isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            health_task = asyncio.create_task(_http(port, "GET", "/health"))
+            t0 = time.monotonic()
+            status, headers, payload = await _http(port, "POST", "/sessions/start", body="{}")
+            start_elapsed = time.monotonic() - t0
+            h_status, _, _ = await asyncio.wait_for(health_task, timeout=3.0)
+            health_elapsed = time.monotonic() - t0
+            assert status == 503, (status, payload)
+            assert payload["error"] == "session log busy"
+            assert headers.get("retry-after") == "1"
+            _assert_secure(headers)
+            assert h_status == 200
+            assert health_elapsed < 2.0, health_elapsed
+            assert start_elapsed < 4.0
+            status, headers, _ = await _http(port, "GET", "/sessions")
+            # WAL readers are not blocked by a RESERVED lock; either way never a 500.
+            assert status in (200, 503)
+            _assert_secure(headers)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                other.execute("ROLLBACK")
+            other.close()
+        status, _, _ = await _http(port, "POST", "/sessions/start", body="{}")
+        assert status == 201
+
+
+@pytest.mark.asyncio
+async def test_http_streaming_unblocked_under_db_lock(tmp_path: Path) -> None:
+    import websockets
+
+    directory = tmp_path / "sessions"
+    cfg = _cfg(tmp_path, feature_hz=20.0)
+    async with running(cfg):
+        await _start(cfg.http_port)
+        other = sqlite3.connect(directory / "sessions.sqlite3", isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            async with websockets.connect(f"ws://127.0.0.1:{cfg.ws_port}") as ws:
+                stamps = []
+                for _ in range(20):
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    stamps.append(time.monotonic())
+            gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+            assert max(gaps) < 1.0, max(gaps)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                other.execute("ROLLBACK")
+            other.close()
+
+
+@pytest.mark.asyncio
+async def test_http_delete_reports_wal_truncated_false_with_reader(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    cfg = _cfg(tmp_path)
+    async with running(cfg):
+        port = cfg.http_port
+        sid = await _start(port)
+        await _http(port, "POST", f"/sessions/{sid}/stop", body="")
+        reader = sqlite3.connect(directory / "sessions.sqlite3", isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM sessions").fetchall()
+            status, headers, payload = await _http(port, "DELETE", f"/sessions/{sid}")
+            assert status == 200 and payload == {"deleted": sid, "wal_truncated": False}
+            _assert_secure(headers)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                reader.execute("ROLLBACK")
+            reader.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cl", ["+2", " 2", "2 ", "2_0", "²", "-1", "0x2"])
+async def test_http_strict_content_length(tmp_path: Path, cl: str) -> None:
+    cfg = _cfg(tmp_path)
+    async with running(cfg):
+        status, headers, _ = await _http(
+            cfg.http_port, "POST", "/sessions/start", body="{}", extra=f"Content-Length: {cl}\r\n"
+        )
+        assert status == 400, (cl, status)
+        _assert_secure(headers)

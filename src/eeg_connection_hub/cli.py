@@ -187,6 +187,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.log_dir and not Path(args.log_dir).expanduser().is_absolute():
+        print(
+            "Config error: --log-dir must be an absolute path (a relative path would depend on the "
+            "current directory and could land inside a repository).",
+            file=sys.stderr,
+        )
+        return 2
     token_supplied = bool(args.access_token)
     strength_error = supplied_token_error(args.access_token)
     if strength_error:
