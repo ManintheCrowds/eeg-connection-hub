@@ -34,6 +34,18 @@ A web page in the user's browser can try to reach a local hub. Two checks run be
 
 Access tokens are scrubbed (`token=***`, `Bearer ***`, and the literal token value) from every log record, including websockets' handshake debug lines under `-v`. The same filter cleans `exc_info`, `exc_text`, and `stack_info`, so a malformed header that echoes the token inside a `ValueError` traceback (for example an `Authorization` value with a stray control byte) does not land in the log. The configured token is replaced first — including percent-encoded forms, upper or lower hex, and that encoded value when it appears outside `token=` — and only then do the `token=` / `Bearer` patterns run. Characters such as `!`, `:`, and `,` used to leave a suffix in header dumps and `?token=` lines; the exact value is removed in full. The startup log line never contains the token.
 
+## Session history API (loopback-only)
+
+When `--log-sessions` is set, `/sessions*` serves stored session history on the HTTP port:
+
+- **Loopback peers only** — the TCP client address must be loopback, even if `--allow-lan` is enabled and the caller has a valid token. Other peers get HTTP 403.
+- **Same front door as `/health`** — the `Host` check, `Origin` allowlist (including rejection of `null`), duplicate-header rejection, and Bearer token (when auth is active) all apply.
+- **Strict ids** — `/sessions/{id}` accepts only canonical UUIDv4 text; `..`, encoded dot segments, and other ids get HTTP 400.
+- **No mutations on GET** — only `POST` starts/stops and `DELETE` deletes. `POST` requires `Content-Type: application/json`, bodies are capped at 4 KiB, and browser mutations still need an allowed `Origin`.
+- **Response headers** — every `/sessions*` response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY`.
+- **Storage** — directory `0700`, database and WAL/SHM files `0600`, symlinks and hard links refused; the hub exits 2 if the log directory cannot be opened safely. Logs never include tokens, session ids, or recorded metrics.
+- Without `--log-sessions`, `/sessions*` returns HTTP 503.
+
 ## Raw EEG opt-in
 
 - `--enable-raw-eeg` refused when bind address is not loopback.

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from eeg_connection_hub.config import HubConfig, is_loopback_host
-from eeg_connection_hub.hub_server import EEGConnectionHub
+from eeg_connection_hub.hub_server import EEGConnectionHub, SessionLogStartupError
 from eeg_connection_hub.security import install_log_redaction
 
 TOKEN_ENV = "EEG_HUB_ACCESS_TOKEN"
@@ -144,6 +144,27 @@ def build_parser() -> argparse.ArgumentParser:
         dest="resolve_interval_sec",
         help="Seconds between live LSL resolve passes (default 3.0)",
     )
+    parser.add_argument(
+        "--log-sessions",
+        action="store_true",
+        help="Enable the local session log (1 Hz band-power rollups in SQLite) and the loopback-only "
+        "/sessions HTTP API. Nothing is recorded until POST /sessions/start.",
+    )
+    parser.add_argument(
+        "--log-dir",
+        default="",
+        metavar="PATH",
+        help="Directory for the session log database (default: $XDG_STATE_HOME/eeg-connection-hub/sessions, "
+        "or ~/.local/state/... on POSIX; %LOCALAPPDATA%\\eeg-connection-hub\\sessions on Windows). "
+        "Keep it outside repos and cloud-synced folders.",
+    )
+    parser.add_argument(
+        "--session-retention-days",
+        type=int,
+        default=90,
+        metavar="N",
+        help="Delete logged sessions older than N days (positive integer, default 90)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser
 
@@ -186,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_origins=tuple(args.allow_origins),
             allow_hosts=tuple(args.allow_hosts),
             resolve_interval_sec=args.resolve_interval_sec,
+            log_sessions=args.log_sessions,
+            log_dir=args.log_dir,
+            session_retention_days=args.session_retention_days,
         )
     except ValueError as exc:
         print(f"Config error: {exc}", file=sys.stderr)
@@ -213,6 +237,9 @@ def main(argv: list[str] | None = None) -> int:
     hub = EEGConnectionHub(config)
     try:
         asyncio.run(hub.run())
+    except SessionLogStartupError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("Stopped.", file=sys.stderr)
         return 0

@@ -38,6 +38,10 @@ class HubConfig:
     # Live LSL: how often to re-resolve streams (resolve blocks; keep off the broadcast tick).
     resolve_interval_sec: float = 3.0
     resolve_wait_sec: float = 0.5
+    # Opt-in local session log (1 Hz band-power rollups, SQLite). Off by default.
+    log_sessions: bool = False
+    log_dir: str = ""  # empty = platform state dir (see session_log.default_log_dir)
+    session_retention_days: int = 90
 
     def __post_init__(self) -> None:
         for origin in self.allow_origins:
@@ -61,6 +65,9 @@ class HubConfig:
             raise ValueError("window_sec must be positive")
         if self.resolve_interval_sec <= 0:
             raise ValueError("resolve_interval_sec must be positive")
+        days = self.session_retention_days
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            raise ValueError("session_retention_days must be a positive integer")
         if self.resolve_wait_sec <= 0 or self.resolve_wait_sec > 0.5:
             raise ValueError("resolve_wait_sec must be in (0, 0.5]")
 
