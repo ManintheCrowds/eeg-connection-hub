@@ -1268,6 +1268,60 @@ def test_failed_purge_under_lock_keeps_active_session_and_queue(tmp_path: Path) 
         logger.close()
 
 
+def test_failed_prune_under_lock_keeps_active_session_and_queue(tmp_path: Path) -> None:
+    """SQLITE_BUSY during retention pruning must not drop an expired but still-recording session."""
+    directory = tmp_path / "sessions"
+    clock = FakeClock()
+    logger = SessionLogger(directory, retention_days=2, clock=clock)
+    logger.open()
+    try:
+        sid = logger.start_session("s")["session_id"]
+        clock.t += 3 * 86400  # the recording session is now past retention
+        with _WriteLock(directory):
+            _queue_rollups(logger, clock, "s")
+            queued = logger.pending_rows
+            assert queued >= 2
+            with pytest.raises(sqlite3.OperationalError, match="locked|busy"):
+                logger.prune_expired()
+            # Starting a new session on another stream prunes first and also fails busy...
+            with pytest.raises(sqlite3.OperationalError, match="locked|busy"):
+                logger.start_session("other")
+            # ...but the old session is still active in memory and still present in SQLite.
+            assert logger.active_session_ids() == [sid]
+            assert logger.pending_rows == queued
+            # It keeps recording while the lock is held.
+            _queue_rollups(logger, clock, "s", seconds=1)
+            assert logger.pending_rows > queued
+            queued = logger.pending_rows
+        assert logger.get_session(sid, include_samples=False)["recording"] is True
+        # Lock released: pruning now succeeds and removes the expired session cleanly.
+        assert logger.prune_expired() == 1
+        assert logger.active_session_ids() == []
+        assert logger.pending_rows == 0
+        with pytest.raises(SessionNotFound):
+            logger.get_session(sid)
+        new = logger.start_session("s")["session_id"]
+        assert logger.active_session_ids() == [new]
+    finally:
+        logger.close()
+
+
+def test_prune_removes_expired_active_session_memory_after_delete(tmp_path: Path) -> None:
+    clock = FakeClock()
+    logger = SessionLogger(tmp_path / "sessions", retention_days=1, clock=clock)
+    logger.open()
+    try:
+        sid = logger.start_session("s")["session_id"]
+        _queue_rollups(logger, clock, "s")
+        clock.t += 2 * 86400
+        assert logger.prune_expired() == 1
+        assert sid not in logger.active_session_ids()
+        assert logger.pending_rows == 0
+        assert logger.list_sessions() == []
+    finally:
+        logger.close()
+
+
 async def _wait_samples(logger: SessionLogger, sid: str, minimum: int, timeout: float = 5.0) -> int:
     deadline = time.monotonic() + timeout
     while True:
