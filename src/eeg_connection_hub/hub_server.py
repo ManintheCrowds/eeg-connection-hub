@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import sqlite3
 import time
 from collections import deque
@@ -60,6 +61,7 @@ _CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
 SESSION_SECURITY_HEADERS = BROWSER_SECURITY_HEADERS
 UI_COOKIE_NAME = "eeg_hub_ui"
 MAX_AUTH_BODY_BYTES = 1024
+MAX_UI_SESSIONS = 32  # issued UI cookie session ids kept in memory
 # RFC 6265 cookie-octets except "%" (we percent-encode, so "%" never appears raw).
 _COOKIE_SAFE = "!#$&'()*+-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
@@ -200,6 +202,9 @@ class EEGConnectionHub:
         self.workers: dict[str, StreamWorker] = {}
         self._started_at = time.time()
         self._query_token_warned = False
+        # Random UI session ids issued by POST /auth (insertion-ordered, oldest evicted first).
+        # In memory only: a hub restart revokes every UI cookie.
+        self._ui_sessions: dict[str, None] = {}
         self._resolve_streams = resolve_streams
         self._clock_injected = local_clock is not None
         self._local_clock = local_clock or time.time
@@ -939,7 +944,30 @@ class EEGConnectionHub:
         if not cookie_origin_ok(origin_values, fetch_site_values, self.config.http_port):
             return False
         value = cookie_value(cookie_headers, UI_COOKIE_NAME)
-        return value is not None and secrets_compare(value, self.config.access_token)
+        return value is not None and self._ui_session_known(value)
+
+    def _ui_session_known(self, value: str) -> bool:
+        """Constant-time membership check of a cookie value against the issued UI session ids."""
+        found = False
+        for sid in self._ui_sessions:
+            if secrets_compare(value, sid):
+                found = True
+        return found
+
+    def _issue_ui_session(self) -> str:
+        sid = secrets.token_urlsafe(32)
+        self._ui_sessions[sid] = None
+        while len(self._ui_sessions) > MAX_UI_SESSIONS:
+            self._ui_sessions.pop(next(iter(self._ui_sessions)))
+        return sid
+
+    def _revoke_ui_session(self, cookie_headers: list[str]) -> None:
+        value = cookie_value(cookie_headers, UI_COOKIE_NAME)
+        if value is None:
+            return
+        for sid in list(self._ui_sessions):
+            if secrets_compare(value, sid):
+                self._ui_sessions.pop(sid, None)
 
     @staticmethod
     async def _send_bytes(
@@ -1005,7 +1033,9 @@ class EEGConnectionHub:
         """POST /auth: exchange the access token for an HttpOnly SameSite=Strict cookie.
 
         Loopback peers only. The token travels in a JSON body, never in the URL, and the
-        cookie is unreadable by page scripts. DELETE /auth clears the cookie.
+        cookie is unreadable by page scripts. The cookie carries a random UI session id that
+        is mapped server-side, never the access token itself. DELETE /auth revokes the
+        presented session id and clears the cookie.
         """
 
         async def reply(
@@ -1028,6 +1058,7 @@ class EEGConnectionHub:
             return
         clear_cookie = f"{UI_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
         if method == "DELETE":
+            self._revoke_ui_session(collected.get("cookie", []))
             await reply(HTTPStatus.OK, {"authenticated": False}, (("Set-Cookie", clear_cookie),))
             return
         body, body_error = await self._read_body(reader, collected)
@@ -1060,7 +1091,8 @@ class EEGConnectionHub:
         if not expected or not secrets_compare(data["token"], expected):
             await reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, (("Set-Cookie", clear_cookie),))
             return
-        cookie = f"{UI_COOKIE_NAME}={quote(expected, safe=_COOKIE_SAFE)}; Path=/; HttpOnly; SameSite=Strict"
+        session_id = self._issue_ui_session()
+        cookie = f"{UI_COOKIE_NAME}={quote(session_id, safe=_COOKIE_SAFE)}; Path=/; HttpOnly; SameSite=Strict"
         await reply(HTTPStatus.OK, {"authenticated": True, "auth_required": True}, (("Set-Cookie", cookie),))
 
     def _start_stream_id(

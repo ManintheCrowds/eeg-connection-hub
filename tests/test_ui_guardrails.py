@@ -275,7 +275,9 @@ async def test_auth_sets_httponly_strict_cookie_and_never_echoes_token() -> None
         assert status == 200
         _assert_security_headers(hdrs, "/auth")
         cookie = hdrs["set-cookie"][0]
-        assert cookie.startswith("eeg_hub_ui=" + TOKEN)
+        value = _cookie_pair(hdrs).split("=", 1)[1]
+        assert value and value != TOKEN and TOKEN not in cookie
+        assert re.fullmatch(r"[A-Za-z0-9_-]{43}", value)  # secrets.token_urlsafe(32)
         attrs = {a.strip().lower() for a in cookie.split(";")[1:]}
         assert {"httponly", "samesite=strict", "path=/"} <= attrs
         assert "secure" not in attrs  # plain http on loopback
@@ -371,16 +373,29 @@ async def test_cookie_is_ignored_when_no_token_is_configured() -> None:
 
 
 async def test_cookie_value_is_percent_encoded() -> None:
+    from urllib.parse import quote
+
+    from eeg_connection_hub.hub_server import _COOKIE_SAFE
+
     weird = "tok;en with spaces/and+plus=0123456789"
     cfg = _lan_config()
     object.__setattr__(cfg, "access_token", weird)
-    async with running_hub(cfg):
+    async with running_hub(cfg) as hub:
         status, hdrs, _ = await _unlock(cfg.http_port, weird)
         assert status == 200
         pair = _cookie_pair(hdrs)
         value = pair.split("=", 1)[1]
-        assert ";" not in value and " " not in value and "%3B" in value and "%20" in value
+        assert ";" not in value and " " not in value and weird not in value
         status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Cookie": pair})
+        assert status == 200
+        # A stored session id with cookie-unsafe characters is percent-encoded on the way out
+        # and decoded on the way back in.
+        hub._ui_sessions[weird] = None
+        encoded = quote(weird, safe=_COOKIE_SAFE)
+        assert "%3B" in encoded and "%20" in encoded
+        status, _, _ = await _raw(
+            cfg.http_port, "GET", "/health", headers={"Cookie": "eeg_hub_ui=" + encoded}
+        )
         assert status == 200
 
 
@@ -411,6 +426,7 @@ def test_cookie_auth_requires_loopback_peer_and_single_cookie() -> None:
     from eeg_connection_hub.hub_server import EEGConnectionHub, cookie_value
 
     hub = EEGConnectionHub(_lan_config())
+    hub._ui_sessions[TOKEN] = None  # stand-in for an issued UI session id
     good = [f"eeg_hub_ui={TOKEN}"]
     assert hub._cookie_authenticated(("127.0.0.1", 5000), good, [], [])
     assert hub._cookie_authenticated(("::1", 5000, 0, 0), good, [], [])
@@ -513,3 +529,72 @@ async def test_cookie_websocket_rejects_other_loopback_port_origin() -> None:
             additional_headers={"Authorization": f"Bearer {TOKEN}", "Origin": "http://localhost:3000"},
         ) as ws:
             assert "stream_id" in await _recv_envelope(ws)
+
+
+# ---------------------------------------------------------------- cookie auth: random UI session id
+
+
+async def test_cookie_is_random_session_id_not_the_access_token() -> None:
+    cfg = _lan_config()
+    async with running_hub(cfg) as hub:
+        _, hdrs1, _ = await _unlock(cfg.http_port, TOKEN)
+        _, hdrs2, _ = await _unlock(cfg.http_port, TOKEN)
+        p1, p2 = _cookie_pair(hdrs1), _cookie_pair(hdrs2)
+        assert p1 != p2  # fresh random id per unlock
+        assert TOKEN not in p1 and TOKEN not in p2
+        assert set(hub._ui_sessions) == {p1.split("=", 1)[1], p2.split("=", 1)[1]}
+        for pair in (p1, p2):
+            status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Cookie": pair})
+            assert status == 200
+        # The raw access token placed in the cookie no longer authenticates.
+        status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Cookie": "eeg_hub_ui=" + TOKEN})
+        assert status == 401
+        # An issued session id is not a bearer credential.
+        sid = p1.split("=", 1)[1]
+        status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Authorization": "Bearer " + sid})
+        assert status == 401
+        async with websockets.connect(
+            f"ws://127.0.0.1:{cfg.ws_port}?token={sid}"
+        ) as ws:
+            with pytest.raises(ConnectionClosed) as exc:
+                await asyncio.wait_for(ws.recv(), timeout=3.0)
+        assert exc.value.rcvd is not None and exc.value.rcvd.code == 4401
+        uri = f"ws://127.0.0.1:{cfg.ws_port}"
+        async with websockets.connect(uri, additional_headers={"Cookie": p1}) as ws:
+            assert "stream_id" in await _recv_envelope(ws)
+
+
+async def test_delete_auth_revokes_ui_session_server_side() -> None:
+    cfg = _lan_config()
+    async with running_hub(cfg) as hub:
+        _, hdrs, _ = await _unlock(cfg.http_port, TOKEN)
+        pair = _cookie_pair(hdrs)
+        _, other_hdrs, _ = await _unlock(cfg.http_port, TOKEN)
+        other = _cookie_pair(other_hdrs)
+        status, _, _ = await _raw(cfg.http_port, "DELETE", "/auth", headers={"Cookie": pair})
+        assert status == 200
+        # Replaying the logged-out cookie fails even though the browser would have dropped it.
+        status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Cookie": pair})
+        assert status == 401
+        async with websockets.connect(
+            f"ws://127.0.0.1:{cfg.ws_port}", additional_headers={"Cookie": pair}
+        ) as ws:
+            with pytest.raises(ConnectionClosed) as exc:
+                await asyncio.wait_for(ws.recv(), timeout=3.0)
+        assert exc.value.rcvd is not None and exc.value.rcvd.code == 4401
+        # Other UI sessions are unaffected.
+        status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Cookie": other})
+        assert status == 200
+        assert len(hub._ui_sessions) == 1
+
+
+def test_ui_sessions_are_bounded_and_memory_only() -> None:
+    from eeg_connection_hub.hub_server import MAX_UI_SESSIONS, EEGConnectionHub
+
+    hub = EEGConnectionHub(_lan_config())
+    issued = [hub._issue_ui_session() for _ in range(MAX_UI_SESSIONS + 5)]
+    assert len(hub._ui_sessions) == MAX_UI_SESSIONS
+    assert not hub._ui_session_known(issued[0])
+    assert hub._ui_session_known(issued[-1])
+    assert len(set(issued)) == len(issued)
+    assert not EEGConnectionHub(_lan_config())._ui_session_known(issued[-1])  # restart revokes

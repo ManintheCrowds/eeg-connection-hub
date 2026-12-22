@@ -54,8 +54,13 @@ When `--log-sessions` is set, `/sessions*` serves stored session history on the 
   the WebSocket port and two booleans.
 - **Browser auth cookie** — browsers cannot set an `Authorization` header on a WebSocket, and
   the UI never puts a token in a URL. `POST /auth` (loopback peers only, JSON body
-  `{"token": "..."}`) checks the token and sets `eeg_hub_ui=<token>; Path=/; HttpOnly;
-  SameSite=Strict`. The cookie is accepted for HTTP and WebSocket requests only from loopback
+  `{"token": "..."}`) checks the token and sets `eeg_hub_ui=<session id>; Path=/; HttpOnly;
+  SameSite=Strict`. The session id is a fresh random value (`secrets.token_urlsafe(32)`) that
+  the hub maps server-side; the cookie never carries the access token, so a disclosed cookie
+  cannot be replayed as a Bearer token. Session ids live in hub memory only (at most 32, oldest
+  evicted first), so a hub restart revokes every UI cookie, and `DELETE /auth` revokes the
+  presented session id on the server as well as clearing the cookie. The cookie is accepted for
+  HTTP and WebSocket requests only from loopback
   peers, only when no header or query token was sent, and only if it appears once. A failed
   WebSocket auth still closes with 4401. `DELETE /auth` clears the cookie.
 - **Cookie requests are bound to the UI origin** — cookies are not scoped to a port, so a page
