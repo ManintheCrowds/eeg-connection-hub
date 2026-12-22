@@ -479,9 +479,19 @@
       }
       const calm = sampleCalm(s);
       const focus = sampleFocus(s);
-      if (baseline.calmHigh !== null && calm >= baseline.calmHigh) counts.settled += 1;
-      else if (baseline.focusHigh !== null && focus !== null && focus >= baseline.focusHigh) counts.active += 1;
-      else counts.steady += 1;
+      // A threshold only separates cues when the baseline it came from actually varies. On a
+      // flat baseline (constant or single-sample input) the 0.67 quantile equals every value,
+      // so ">=" would label every second settled or active; those seconds stay steady instead.
+      if (baseline.calmVaries && baseline.calmHigh !== null && calm >= baseline.calmHigh) {
+        counts.settled += 1;
+      } else if (
+        baseline.focusVaries &&
+        baseline.focusHigh !== null &&
+        focus !== null &&
+        focus >= baseline.focusHigh
+      ) {
+        counts.active += 1;
+      } else counts.steady += 1;
     });
     return counts;
   }
@@ -507,6 +517,8 @@
     return {
       calmHigh: quantile(calm, 0.67),
       focusHigh: quantile(focus, 0.67),
+      calmVaries: calm.length > 1 && calm[0] !== calm[calm.length - 1],
+      focusVaries: focus.length > 1 && focus[0] !== focus[focus.length - 1],
       n: calm.length,
     };
   }
