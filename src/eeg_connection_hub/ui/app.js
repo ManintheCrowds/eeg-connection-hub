@@ -420,13 +420,15 @@
       headers: { "Content-Type": "application/json" },
       body: "{}",
     });
+    if (!res.ok && res.status !== 404) {
+      // The server session is still recording (e.g. 503 log busy, 500): keep the id so Stop
+      // stays available and the recording is not orphaned.
+      $("session-msg").textContent = sessionError(res) + " Recording is still active; try Stop again.";
+      return;
+    }
     state.recordingId = null;
     $("session-start").disabled = false;
     $("session-stop").disabled = true;
-    if (!res.ok && res.status !== 404) {
-      $("session-msg").textContent = sessionError(res);
-      return;
-    }
     $("session-msg").textContent = "Recording stopped.";
     await showSummary(id);
     await loadTrends();
