@@ -412,12 +412,104 @@ def test_cookie_auth_requires_loopback_peer_and_single_cookie() -> None:
 
     hub = EEGConnectionHub(_lan_config())
     good = [f"eeg_hub_ui={TOKEN}"]
-    assert hub._cookie_authenticated(("127.0.0.1", 5000), good)
-    assert hub._cookie_authenticated(("::1", 5000, 0, 0), good)
-    assert hub._cookie_authenticated(("::ffff:127.0.0.1", 5000, 0, 0), good)
-    assert not hub._cookie_authenticated(("10.0.0.5", 5000), good)
-    assert not hub._cookie_authenticated(None, good)
-    assert not hub._cookie_authenticated(("127.0.0.1", 5000), [f"eeg_hub_ui={TOKEN}; eeg_hub_ui={TOKEN}"])
-    assert not hub._cookie_authenticated(("127.0.0.1", 5000), ["other=1"])
+    assert hub._cookie_authenticated(("127.0.0.1", 5000), good, [], [])
+    assert hub._cookie_authenticated(("::1", 5000, 0, 0), good, [], [])
+    assert hub._cookie_authenticated(("::ffff:127.0.0.1", 5000, 0, 0), good, [], [])
+    assert not hub._cookie_authenticated(("10.0.0.5", 5000), good, [], [])
+    assert not hub._cookie_authenticated(None, good, [], [])
+    assert not hub._cookie_authenticated(
+        ("127.0.0.1", 5000), [f"eeg_hub_ui={TOKEN}; eeg_hub_ui={TOKEN}"], [], []
+    )
+    assert not hub._cookie_authenticated(("127.0.0.1", 5000), ["other=1"], [], [])
     assert cookie_value(["a=1; eeg_hub_ui=x%3By"], "eeg_hub_ui") == "x;y"
     assert cookie_value(["eeg_hub_ui=%FF"], "eeg_hub_ui") is None
+
+
+# ---------------------------------------------------------------- cookie auth: UI-origin binding
+
+
+def test_cookie_origin_ok_unit() -> None:
+    from eeg_connection_hub.hub_server import cookie_origin_ok
+
+    assert cookie_origin_ok([], [], 8766)
+    assert cookie_origin_ok(["http://127.0.0.1:8766"], [], 8766)
+    assert cookie_origin_ok(["http://localhost:8766"], ["same-origin"], 8766)
+    assert cookie_origin_ok(["http://[::1]:8766"], [], 8766)
+    assert cookie_origin_ok(["http://LOCALHOST:8766/"], [], 8766)
+    assert not cookie_origin_ok(["http://localhost:3000"], [], 8766)
+    assert not cookie_origin_ok(["http://127.0.0.1:8765"], [], 8766)  # the WS port is not the UI origin
+    assert not cookie_origin_ok(["http://127.0.0.1"], [], 8766)  # default port 80
+    assert cookie_origin_ok(["http://127.0.0.1"], [], 80)
+    assert not cookie_origin_ok(["https://127.0.0.1:8766"], [], 8766)
+    assert not cookie_origin_ok(["http://localhost:8766", "http://localhost:8766"], [], 8766)
+    assert cookie_origin_ok([], ["same-origin"], 8766)
+    assert cookie_origin_ok([], ["none"], 8766)
+    assert not cookie_origin_ok([], ["same-site"], 8766)
+    assert not cookie_origin_ok([], ["cross-site"], 8766)
+    assert not cookie_origin_ok([], ["same-origin", "same-origin"], 8766)
+
+
+async def test_cookie_http_rejects_other_loopback_port_origin() -> None:
+    cfg = _lan_config()
+    async with running_hub(cfg):
+        _, hdrs, _ = await _unlock(cfg.http_port, TOKEN)
+        pair = _cookie_pair(hdrs)
+        own = f"http://127.0.0.1:{cfg.http_port}"
+        status, _, _ = await _raw(cfg.http_port, "GET", "/health", headers={"Cookie": pair, "Origin": own})
+        assert status == 200
+        for origin in ("http://localhost:3000", f"http://127.0.0.1:{cfg.ws_port}", "http://localhost"):
+            status, hdrs, _ = await _raw(
+                cfg.http_port, "GET", "/health", headers={"Cookie": pair, "Origin": origin}
+            )
+            assert status == 401, origin
+            _assert_security_headers(hdrs, "cookie cross-port " + origin)
+        status, _, _ = await _raw(
+            cfg.http_port,
+            "DELETE",
+            "/sessions",
+            headers={"Cookie": pair, "Origin": "http://localhost:3000"},
+        )
+        assert status == 401
+        status, _, _ = await _raw(
+            cfg.http_port, "GET", "/health", headers={"Cookie": pair, "Sec-Fetch-Site": "same-site"}
+        )
+        assert status == 401
+        status, _, _ = await _raw(
+            cfg.http_port, "GET", "/health", headers={"Cookie": pair, "Sec-Fetch-Site": "same-origin"}
+        )
+        assert status == 200
+        # Header-token clients keep the existing rule: any loopback Origin passes.
+        status, _, _ = await _raw(
+            cfg.http_port,
+            "GET",
+            "/health",
+            headers={"Authorization": f"Bearer {TOKEN}", "Origin": "http://localhost:3000"},
+        )
+        assert status == 200
+
+
+async def test_cookie_websocket_rejects_other_loopback_port_origin() -> None:
+    cfg = _lan_config()
+    async with running_hub(cfg):
+        _, hdrs, _ = await _unlock(cfg.http_port, TOKEN)
+        pair = _cookie_pair(hdrs)
+        uri = f"ws://127.0.0.1:{cfg.ws_port}"
+        async with websockets.connect(
+            uri, additional_headers={"Cookie": pair, "Origin": f"http://localhost:{cfg.http_port}"}
+        ) as ws:
+            assert "stream_id" in await _recv_envelope(ws)
+        for extra in (
+            {"Origin": "http://localhost:3000"},
+            {"Origin": f"http://127.0.0.1:{cfg.ws_port}"},
+            {"Sec-Fetch-Site": "same-site"},
+        ):
+            async with websockets.connect(uri, additional_headers={"Cookie": pair, **extra}) as ws:
+                with pytest.raises(ConnectionClosed) as exc:
+                    await asyncio.wait_for(ws.recv(), timeout=3.0)
+            assert exc.value.rcvd is not None and exc.value.rcvd.code == 4401, extra
+        # Header-token clients keep the existing rule: any loopback Origin passes.
+        async with websockets.connect(
+            uri,
+            additional_headers={"Authorization": f"Bearer {TOKEN}", "Origin": "http://localhost:3000"},
+        ) as ws:
+            assert "stream_id" in await _recv_envelope(ws)

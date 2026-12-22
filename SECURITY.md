@@ -57,9 +57,18 @@ When `--log-sessions` is set, `/sessions*` serves stored session history on the 
   `{"token": "..."}`) checks the token and sets `eeg_hub_ui=<token>; Path=/; HttpOnly;
   SameSite=Strict`. The cookie is accepted for HTTP and WebSocket requests only from loopback
   peers, only when no header or query token was sent, and only if it appears once. A failed
-  WebSocket auth still closes with 4401. `DELETE /auth` clears the cookie. Cookies are not
-  scoped to a port, so other services on the same loopback host name also receive this cookie;
-  run untrusted local web services under a different host name if that matters to you.
+  WebSocket auth still closes with 4401. `DELETE /auth` clears the cookie.
+- **Cookie requests are bound to the UI origin** — cookies are not scoped to a port, so a page
+  served from another loopback port (for example a local dev server) is same-site and the
+  browser would attach this cookie. A request that authenticates with the cookie, on HTTP or on
+  the WebSocket, is therefore accepted only when its `Origin` is a loopback `http` origin on the
+  hub's own HTTP port (the origin that served the UI). A cookie request from any other loopback
+  port gets HTTP 401, or WebSocket close 4401. When `Origin` is absent, a browser
+  `Sec-Fetch-Site` header other than `same-origin` or `none` is also refused. Clients that send
+  the access token in the `Authorization` header or query string keep the general rule (any
+  loopback `Origin`). Because cookies ignore ports, other services on the same loopback host
+  name still receive this cookie; run untrusted local web services under a different host name
+  if that matters to you.
 - **Headers** — every HTTP response carries `Content-Security-Policy: default-src 'none';
   script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*
   ws://localhost:*; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
