@@ -783,6 +783,10 @@ class SessionLogger:
             }
             if not expired:
                 return 0
+            # Delete in SQLite FIRST. If it fails (e.g. database is locked), in-memory state is
+            # untouched, so an expired session that is still recording keeps recording and its
+            # queued rollups survive; the prune is retried on the next start or startup.
+            cur = conn.execute("DELETE FROM sessions WHERE started_at < ?", (cutoff,))
             with self._lock:
                 for active in list(self._active.values()):
                     if active.session_id in expired:
@@ -790,7 +794,6 @@ class SessionLogger:
                         self._active.pop(active.stream_id, None)
                 for sid in expired:
                     self._drop_pending_locked(sid)
-            cur = conn.execute("DELETE FROM sessions WHERE started_at < ?", (cutoff,))
             self._after_delete_checkpoint()
             return max(0, cur.rowcount)
 

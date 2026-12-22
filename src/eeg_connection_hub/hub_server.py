@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import sqlite3
 import time
 from collections import deque
@@ -19,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 import numpy as np
 
@@ -28,7 +29,13 @@ from eeg_connection_hub.config import HubConfig
 from eeg_connection_hub.features import features_from_buffer, synth_features, warming_features
 from eeg_connection_hub.lsl_discovery import DiscoveredStream, discover_muse_eeg_streams
 from eeg_connection_hub.schemas import build_envelope, validate_envelope
-from eeg_connection_hub.security import extract_token, front_door_decision, header_values
+from eeg_connection_hub.security import (
+    extract_token,
+    front_door_decision,
+    header_values,
+    is_loopback_origin,
+    normalize_origin,
+)
 from eeg_connection_hub.session_log import (
     SessionConflict,
     SessionLogError,
@@ -54,6 +61,7 @@ _CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
 SESSION_SECURITY_HEADERS = BROWSER_SECURITY_HEADERS
 UI_COOKIE_NAME = "eeg_hub_ui"
 MAX_AUTH_BODY_BYTES = 1024
+MAX_UI_SESSIONS = 32  # issued UI cookie session ids kept in memory
 # RFC 6265 cookie-octets except "%" (we percent-encode, so "%" never appears raw).
 _COOKIE_SAFE = "!#$&'()*+-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
@@ -71,6 +79,31 @@ def is_loopback_peer(peer: object) -> bool:
     if mapped is not None:
         addr = mapped
     return addr.is_loopback
+
+
+def cookie_origin_ok(origin_values: list[str], fetch_site_values: list[str], http_port: int) -> bool:
+    """Origin rule for requests that authenticate with the UI cookie.
+
+    Cookies ignore ports, so a page served from another loopback port is same-site and the
+    browser attaches the cookie. Such a request is accepted only when its Origin is a loopback
+    http origin on the hub's own HTTP port (the UI's origin). With no Origin (same-origin GET
+    from the UI, or a non-browser client), a browser ``Sec-Fetch-Site`` other than
+    ``same-origin``/``none`` is refused. Header/query-token clients are not subject to this.
+    """
+    if len(origin_values) > 1 or len(fetch_site_values) > 1:
+        return False
+    if origin_values:
+        origin = normalize_origin(origin_values[0])
+        if not is_loopback_origin(origin):
+            return False
+        parts = urlsplit(origin)
+        if parts.scheme != "http":
+            return False
+        port = parts.port if parts.port is not None else 80
+        return port == int(http_port)
+    if fetch_site_values:
+        return fetch_site_values[0].strip().lower() in ("same-origin", "none")
+    return True
 
 
 def cookie_value(cookie_headers: list[str], name: str) -> str | None:
@@ -169,6 +202,9 @@ class EEGConnectionHub:
         self.workers: dict[str, StreamWorker] = {}
         self._started_at = time.time()
         self._query_token_warned = False
+        # Random UI session ids issued by POST /auth (insertion-ordered, oldest evicted first).
+        # In memory only: a hub restart revokes every UI cookie.
+        self._ui_sessions: dict[str, None] = {}
         self._resolve_streams = resolve_streams
         self._clock_injected = local_clock is not None
         self._local_clock = local_clock or time.time
@@ -572,7 +608,12 @@ class EEGConnectionHub:
             self._warn_query_token("WebSocket")
         if token is None and token_required(self.config):
             cookies = _ws_header_values(websocket, "Cookie")
-            if self._cookie_authenticated(getattr(websocket, "remote_address", None), cookies):
+            if self._cookie_authenticated(
+                getattr(websocket, "remote_address", None),
+                cookies,
+                _ws_header_values(websocket, "Origin"),
+                _ws_header_values(websocket, "Sec-Fetch-Site"),
+            ):
                 token = self.config.access_token
         if not validate_token(self.config, token):
             await websocket.close(code=4401, reason="unauthorized")
@@ -676,8 +717,15 @@ class EEGConnectionHub:
             parsed = urlparse(path)
             query = parse_qs(parsed.query)
             token, via_query = extract_token(lambda name: headers.get(name.lower()), query)
-            if token is None and token_required(self.config) and self._cookie_authenticated(
-                writer.get_extra_info("peername"), collected.get("cookie", [])
+            if (
+                token is None
+                and token_required(self.config)
+                and self._cookie_authenticated(
+                    writer.get_extra_info("peername"),
+                    collected.get("cookie", []),
+                    collected.get("origin", []),
+                    collected.get("sec-fetch-site", []),
+                )
             ):
                 token = self.config.access_token
             if via_query and token_required(self.config):
@@ -880,12 +928,46 @@ class EEGConnectionHub:
             logger.warning("session log request failed (%s)", exc.__class__.__name__)
             await reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "session log unavailable"})
 
-    def _cookie_authenticated(self, peer: object, cookie_headers: list[str]) -> bool:
-        """True when a loopback browser presents the UI cookie set by POST /auth."""
+    def _cookie_authenticated(
+        self,
+        peer: object,
+        cookie_headers: list[str],
+        origin_values: list[str],
+        fetch_site_values: list[str],
+    ) -> bool:
+        """True when a loopback browser presents the UI cookie set by POST /auth.
+
+        The request must also come from the UI's own origin (see :func:`cookie_origin_ok`).
+        """
         if not self.config.access_token or not is_loopback_peer(peer):
             return False
+        if not cookie_origin_ok(origin_values, fetch_site_values, self.config.http_port):
+            return False
         value = cookie_value(cookie_headers, UI_COOKIE_NAME)
-        return value is not None and secrets_compare(value, self.config.access_token)
+        return value is not None and self._ui_session_known(value)
+
+    def _ui_session_known(self, value: str) -> bool:
+        """Constant-time membership check of a cookie value against the issued UI session ids."""
+        found = False
+        for sid in self._ui_sessions:
+            if secrets_compare(value, sid):
+                found = True
+        return found
+
+    def _issue_ui_session(self) -> str:
+        sid = secrets.token_urlsafe(32)
+        self._ui_sessions[sid] = None
+        while len(self._ui_sessions) > MAX_UI_SESSIONS:
+            self._ui_sessions.pop(next(iter(self._ui_sessions)))
+        return sid
+
+    def _revoke_ui_session(self, cookie_headers: list[str]) -> None:
+        value = cookie_value(cookie_headers, UI_COOKIE_NAME)
+        if value is None:
+            return
+        for sid in list(self._ui_sessions):
+            if secrets_compare(value, sid):
+                self._ui_sessions.pop(sid, None)
 
     @staticmethod
     async def _send_bytes(
@@ -951,7 +1033,9 @@ class EEGConnectionHub:
         """POST /auth: exchange the access token for an HttpOnly SameSite=Strict cookie.
 
         Loopback peers only. The token travels in a JSON body, never in the URL, and the
-        cookie is unreadable by page scripts. DELETE /auth clears the cookie.
+        cookie is unreadable by page scripts. The cookie carries a random UI session id that
+        is mapped server-side, never the access token itself. DELETE /auth revokes the
+        presented session id and clears the cookie.
         """
 
         async def reply(
@@ -974,6 +1058,7 @@ class EEGConnectionHub:
             return
         clear_cookie = f"{UI_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
         if method == "DELETE":
+            self._revoke_ui_session(collected.get("cookie", []))
             await reply(HTTPStatus.OK, {"authenticated": False}, (("Set-Cookie", clear_cookie),))
             return
         body, body_error = await self._read_body(reader, collected)
@@ -1006,7 +1091,8 @@ class EEGConnectionHub:
         if not expected or not secrets_compare(data["token"], expected):
             await reply(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, (("Set-Cookie", clear_cookie),))
             return
-        cookie = f"{UI_COOKIE_NAME}={quote(expected, safe=_COOKIE_SAFE)}; Path=/; HttpOnly; SameSite=Strict"
+        session_id = self._issue_ui_session()
+        cookie = f"{UI_COOKIE_NAME}={quote(session_id, safe=_COOKIE_SAFE)}; Path=/; HttpOnly; SameSite=Strict"
         await reply(HTTPStatus.OK, {"authenticated": True, "auth_required": True}, (("Set-Cookie", cookie),))
 
     def _start_stream_id(

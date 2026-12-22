@@ -112,7 +112,8 @@ works offline. It shows:
 
 Every label is a personal mindfulness cue for your own reflection, never a clinical or
 diagnostic measure. When the hub requires an access token (`--allow-lan`), the page asks for it
-once and exchanges it at `POST /auth` for an `HttpOnly; SameSite=Strict` cookie that only works
+once and exchanges it at `POST /auth` for an `HttpOnly; SameSite=Strict` cookie (a random
+server-side session id, not the token itself) that only works
 from this computer. The page never stores tokens or session data in the browser.
 
 ## Validation status
