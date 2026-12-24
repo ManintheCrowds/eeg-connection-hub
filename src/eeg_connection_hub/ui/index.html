@@ -45,6 +45,9 @@
       <button id="session-start" type="button">Start recording</button>
       <button id="session-stop" type="button" disabled>Stop recording</button>
       <span id="session-msg" class="msg" role="status"></span>
+      <button id="cal-start" type="button">Start 2-min baseline</button>
+      <button id="cal-cancel" type="button" disabled>Cancel baseline</button>
+      <span id="cal-status" class="msg" role="status">Baseline: idle</span>
     </section>
 
     <section class="grid">
@@ -59,8 +62,35 @@
         <p id="breath-phase" class="phase">Breathe in…</p>
         <p id="cue-status" class="msg" role="status">Waiting for data…</p>
         <p class="hint">Follow the orb: it grows as you breathe in and shrinks as you breathe out.
-          It glows more as the calm cue rises. The cue pauses while a blink or jaw
-          clench is detected.</p>
+          It glows more as the calm cue rises. The cue pauses while a blink, jaw
+          clench, or head movement is detected.</p>
+      </div>
+
+      <div class="panel cue" aria-labelledby="contact-title">
+        <h2 id="contact-title">Contact quality &amp; artifact gate</h2>
+        <svg id="head-ring" viewBox="0 0 200 200" width="190" height="190" role="img"
+             aria-label="4-electrode contact quality head ring for TP9, AF7, AF8, and TP10">
+          <polygon class="head-nose" points="100,14 91,30 109,30"></polygon>
+          <circle class="head-outline" cx="100" cy="106" r="74"></circle>
+          <g id="ch-AF7" class="electrode q-off">
+            <circle cx="62" cy="54" r="17"></circle>
+            <text x="62" y="58" text-anchor="middle">AF7</text>
+          </g>
+          <g id="ch-AF8" class="electrode q-off">
+            <circle cx="138" cy="54" r="17"></circle>
+            <text x="138" y="58" text-anchor="middle">AF8</text>
+          </g>
+          <g id="ch-TP9" class="electrode q-off">
+            <circle cx="38" cy="134" r="17"></circle>
+            <text x="38" y="138" text-anchor="middle">TP9</text>
+          </g>
+          <g id="ch-TP10" class="electrode q-off">
+            <circle cx="162" cy="134" r="17"></circle>
+            <text x="162" y="138" text-anchor="middle">TP10</text>
+          </g>
+        </svg>
+        <p id="contact-summary" class="msg" role="status">Contact: waiting…</p>
+        <p id="artifact-summary" class="hint" role="status">Artifact gate: waiting…</p>
       </div>
 
       <div class="panel" aria-labelledby="live-title">
@@ -72,12 +102,31 @@
           <dd id="m-focus">–</dd>
           <dt>Focus cue (beta / theta)</dt>
           <dd id="m-focus-bt">–</dd>
+          <dt>Alpha peak (IAF, Hz)</dt>
+          <dd id="m-iaf">–</dd>
+          <dt>Frontal alpha balance (AF8 − AF7)</dt>
+          <dd id="m-faa">–</dd>
+          <dt>Spectral entropy (0–1)</dt>
+          <dd id="m-entropy">–</dd>
+          <dt>Baseline z-scores (calm / focus / alpha)</dt>
+          <dd id="m-zscores">–</dd>
         </dl>
         <h3>Band powers (relative)</h3>
         <svg id="bands" viewBox="0 0 320 120" width="320" height="120" role="img"
              aria-label="Relative delta, theta, alpha and beta band powers">
           <g id="band-bars"></g>
         </svg>
+        <h3>Live spectrogram (1–30 Hz, derived bins only)</h3>
+        <div class="spec-wrap">
+          <canvas id="spectrogram" width="320" height="120" role="img"
+                  aria-label="Scrolling frequency spectrogram from 1 to 30 Hz"></canvas>
+          <div class="spec-axis" aria-hidden="true">
+            <span>30 Hz</span>
+            <span>12 Hz</span>
+            <span>8 Hz</span>
+            <span>1 Hz</span>
+          </div>
+        </div>
         <p id="quality" class="msg"></p>
       </div>
     </section>
