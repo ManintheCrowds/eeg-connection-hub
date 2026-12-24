@@ -42,6 +42,8 @@ class HubConfig:
     log_sessions: bool = False
     log_dir: str = ""  # empty = platform state dir (see session_log.default_log_dir)
     session_retention_days: int = 90
+    # Opt-in loopback-only read-only passive-BCI MCP HTTP port (0 = disabled).
+    mcp_port: int = 0
 
     def __post_init__(self) -> None:
         for origin in self.allow_origins:
@@ -70,6 +72,12 @@ class HubConfig:
             raise ValueError("session_retention_days must be a positive integer")
         if self.resolve_wait_sec <= 0 or self.resolve_wait_sec > 0.5:
             raise ValueError("resolve_wait_sec must be in (0, 0.5]")
+        if (
+            isinstance(self.mcp_port, bool)
+            or not isinstance(self.mcp_port, int)
+            or not (0 <= self.mcp_port <= 65535)
+        ):
+            raise ValueError("mcp_port must be an integer in 0..65535")
 
     @property
     def bind_all(self) -> bool:

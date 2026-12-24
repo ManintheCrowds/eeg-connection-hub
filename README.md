@@ -71,6 +71,7 @@ Local-first by default: loopback bind, no phone-home (see [PRIVACY.md](PRIVACY.m
 | `--log-sessions` | off | Enable the local session log (1 Hz band-power rollups in SQLite) and the loopback-only `/sessions` HTTP API |
 | `--log-dir PATH` | state dir | Session log directory (default `$XDG_STATE_HOME/eeg-connection-hub/sessions`, `~/.local/state/...`; `%LOCALAPPDATA%\eeg-connection-hub\sessions` on Windows). Keep it outside repos and cloud-synced folders |
 | `--session-retention-days N` | `90` | Auto-delete logged sessions older than N days (positive integer) |
+| `--mcp-port PORT` | `0` (off) | Enable read-only loopback-only (`127.0.0.1`) passive-BCI MCP HTTP outlet on `POST /mcp` |
 
 ## Local session log (opt-in)
 
@@ -115,6 +116,25 @@ diagnostic measure. When the hub requires an access token (`--allow-lan`), the p
 once and exchanges it at `POST /auth` for an `HttpOnly; SameSite=Strict` cookie (a random
 server-side session id, not the token itself) that only works
 from this computer. The page never stores tokens or session data in the browser.
+
+## Passive-BCI MCP state outlet (read-only, loopback-only)
+
+Local agents can read derived passive-BCI state (calm/focus baseline z-scores, per-channel
+`TP9`/`AF7`/`AF8`/`TP10` contact quality, and high-SNR blink/jaw/IMU cue flags) asynchronously
+outside the `<200 ms` local DSP loop without ever touching raw EEG:
+
+```bash
+# Zero-port stdio MCP server (synthetic demo):
+eeg-hub-mcp --transport stdio --synth 1
+
+# Or attach loopback-only HTTP JSON-RPC MCP to eeg-hub (POST http://127.0.0.1:8767/mcp):
+eeg-hub --synth 1 --mcp-port 8767
+```
+
+Read-only tools: `list_streams`, `get_passive_bci_state`, `get_contact_quality`, `get_cue_flags`.
+Read-only resources: `eeg://streams`, `eeg://state/latest`, `eeg://streams/{stream_id}/state`.
+See [SECURITY.md](SECURITY.md) for loopback, `Host`/`Origin`, `Content-Type`, and fail-closed
+`raw_eeg` guardrails.
 
 ## Validation status
 
