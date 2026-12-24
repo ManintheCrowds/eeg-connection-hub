@@ -6,6 +6,8 @@
   --accent: #7cc4a4;
   --accent-2: #8fb8e8;
   --warn: #e0b060;
+  --poor: #d97c6c;
+  --off: #6b7785;
   --line: #2a3642;
 }
 
@@ -68,15 +70,48 @@ button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent);
 #orb.gated .orb-core { fill: var(--warn); opacity: 0.3; }
 #orb.gated .orb-ring { stroke: var(--warn); opacity: 0.4; }
 
+.head-outline { fill: none; stroke: var(--line); stroke-width: 2; stroke-dasharray: 4 4; }
+.head-nose { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.electrode circle { stroke-width: 2; transition: fill 180ms ease, stroke 180ms ease; }
+.electrode text { fill: var(--ink); font-size: 10px; font-weight: 600; }
+.electrode.q-good circle { fill: rgba(124, 196, 164, 0.32); stroke: var(--accent); }
+.electrode.q-fair circle { fill: rgba(224, 176, 96, 0.28); stroke: var(--warn); }
+.electrode.q-poor circle { fill: rgba(217, 124, 108, 0.30); stroke: var(--poor); }
+.electrode.q-off circle { fill: rgba(107, 119, 133, 0.22); stroke: var(--off); }
+
 .phase { font-size: 1.1rem; margin: 0.25rem 0; }
 
 .metrics { display: grid; grid-template-columns: 1fr auto; gap: 0.3rem 1rem; margin: 0; }
 .metrics dt { color: var(--muted); }
-.metrics dd { margin: 0; font-variant-numeric: tabular-nums; font-size: 1.2rem; }
+.metrics dd { margin: 0; font-variant-numeric: tabular-nums; font-size: 1.05rem; }
 
 .band-bar { fill: var(--accent-2); }
 .band-label { fill: var(--muted); font-size: 12px; }
 .band-value { fill: var(--ink); font-size: 12px; }
+
+.spec-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+
+#spectrogram {
+  background: #0b1016;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: block;
+  width: 320px;
+  height: 120px;
+}
+
+.spec-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 
 .chart { min-height: 40px; overflow-x: auto; }
 .uplot { color: var(--ink); }

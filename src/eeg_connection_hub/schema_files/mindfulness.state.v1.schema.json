@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mindfulness.state.v1.schema.json",
+  "title": "EEG Connection Hub derived mindfulness state v1 (no raw EEG)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contact_quality",
+    "artifacts",
+    "cues",
+    "spectrogram",
+    "calibration",
+    "z_scores"
+  ],
+  "properties": {
+    "schema": {
+      "const": "eeg-connection-hub.mindfulness/v1"
+    },
+    "contact_quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channels", "overall_score", "overall_status"],
+      "properties": {
+        "channels": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["TP9", "AF7", "AF8", "TP10"],
+          "properties": {
+            "TP9": { "$ref": "#/$defs/channel_contact" },
+            "AF7": { "$ref": "#/$defs/channel_contact" },
+            "AF8": { "$ref": "#/$defs/channel_contact" },
+            "TP10": { "$ref": "#/$defs/channel_contact" }
+          }
+        },
+        "overall_score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "overall_status": { "enum": ["good", "fair", "poor", "off"] }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "flatline",
+        "clipping",
+        "blink",
+        "jaw_clench",
+        "motion",
+        "motion_available",
+        "any_artifact"
+      ],
+      "properties": {
+        "flatline": { "type": "boolean" },
+        "clipping": { "type": "boolean" },
+        "blink": { "type": "boolean" },
+        "jaw_clench": { "type": "boolean" },
+        "motion": { "type": "boolean" },
+        "motion_available": { "type": "boolean" },
+        "any_artifact": { "type": "boolean" }
+      }
+    },
+    "cues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "iaf_hz",
+        "frontal_alpha_asymmetry",
+        "spectral_entropy",
+        "calm_ratio",
+        "focus_ratio"
+      ],
+      "properties": {
+        "iaf_hz": { "type": ["number", "null"], "minimum": 4, "maximum": 20 },
+        "frontal_alpha_asymmetry": { "type": ["number", "null"] },
+        "spectral_entropy": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "calm_ratio": { "type": ["number", "null"], "minimum": 0 },
+        "focus_ratio": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "spectrogram": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["freq_min_hz", "freq_max_hz", "bin_hz", "bins"],
+      "properties": {
+        "freq_min_hz": { "type": "number", "minimum": 0 },
+        "freq_max_hz": { "type": "number", "minimum": 0 },
+        "bin_hz": { "type": "number", "exclusiveMinimum": 0 },
+        "bins": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    },
+    "calibration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "eyes_open_sec",
+        "eyes_closed_sec",
+        "elapsed_sec",
+        "remaining_sec",
+        "progress",
+        "eyes_open_samples",
+        "eyes_closed_samples",
+        "artifact_skipped",
+        "baseline_ready",
+        "eyes_open_alpha_mean",
+        "eyes_closed_alpha_mean"
+      ],
+      "properties": {
+        "phase": { "enum": ["idle", "eyes_open", "eyes_closed", "complete"] },
+        "eyes_open_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "eyes_closed_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "elapsed_sec": { "type": "number", "minimum": 0 },
+        "remaining_sec": { "type": "number", "minimum": 0 },
+        "progress": { "type": "number", "minimum": 0, "maximum": 1 },
+        "eyes_open_samples": { "type": "integer", "minimum": 0 },
+        "eyes_closed_samples": { "type": "integer", "minimum": 0 },
+        "artifact_skipped": { "type": "integer", "minimum": 0 },
+        "baseline_ready": { "type": "boolean" },
+        "eyes_open_alpha_mean": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "eyes_closed_alpha_mean": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+      }
+    },
+    "z_scores": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "calm",
+        "focus",
+        "delta",
+        "theta",
+        "alpha",
+        "beta",
+        "iaf_hz",
+        "frontal_alpha_asymmetry",
+        "spectral_entropy"
+      ],
+      "properties": {
+        "calm": { "type": ["number", "null"] },
+        "focus": { "type": ["number", "null"] },
+        "delta": { "type": ["number", "null"] },
+        "theta": { "type": ["number", "null"] },
+        "alpha": { "type": ["number", "null"] },
+        "beta": { "type": ["number", "null"] },
+        "iaf_hz": { "type": ["number", "null"] },
+        "frontal_alpha_asymmetry": { "type": ["number", "null"] },
+        "spectral_entropy": { "type": ["number", "null"] }
+      }
+    }
+  },
+  "$defs": {
+    "channel_contact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "status", "score", "std_uv", "max_abs_uv", "line_noise_ratio"],
+      "properties": {
+        "channel": { "enum": ["TP9", "AF7", "AF8", "TP10"] },
+        "status": { "enum": ["good", "fair", "poor", "off"] },
+        "score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "std_uv": { "type": "number", "minimum": 0 },
+        "max_abs_uv": { "type": "number", "minimum": 0 },
+        "line_noise_ratio": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    }
+  }
+}

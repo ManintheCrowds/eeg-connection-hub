@@ -9,7 +9,7 @@ def test_schemas_are_package_data() -> None:
     root = schemas.SCHEMA_DIR
     assert root.is_dir()
     names = sorted(p.name for p in root.iterdir() if p.name.endswith(".json"))
-    assert names == [schemas.FEATURES_SCHEMA, schemas.ENVELOPE_SCHEMA]
+    assert names == sorted([schemas.FEATURES_SCHEMA, schemas.ENVELOPE_SCHEMA, schemas.MINDFULNESS_SCHEMA])
 
 
 def test_envelope_ref_resolves_via_registry() -> None:

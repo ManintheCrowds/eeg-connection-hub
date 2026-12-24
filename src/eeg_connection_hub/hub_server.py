@@ -27,7 +27,18 @@ import numpy as np
 from eeg_connection_hub.auth import secrets_compare, token_required, validate_token
 from eeg_connection_hub.config import HubConfig
 from eeg_connection_hub.features import features_from_buffer, synth_features, warming_features
-from eeg_connection_hub.lsl_discovery import DiscoveredStream, discover_muse_eeg_streams
+from eeg_connection_hub.lsl_discovery import (
+    DiscoveredStream,
+    discover_muse_aux_streams,
+    discover_muse_eeg_streams,
+)
+from eeg_connection_hub.mindfulness_dsp import (
+    ArtifactFlags,
+    BaselineCalibrator,
+    analyze_eeg_window,
+    synth_mindfulness_state,
+    warming_mindfulness_state,
+)
 from eeg_connection_hub.schemas import build_envelope, validate_envelope
 from eeg_connection_hub.security import (
     extract_token,
@@ -127,6 +138,25 @@ def _is_sessions_path(path: str) -> bool:
     return path == "/sessions" or path.startswith("/sessions/")
 
 
+def _is_calibration_path(path: str) -> bool:
+    return path == "/calibration" or path.startswith("/calibration/")
+
+
+def _artifact_reason(flags: ArtifactFlags) -> str:
+    reasons = [
+        name
+        for name, active in (
+            ("flatline", flags.flatline),
+            ("clipping", flags.clipping),
+            ("blink", flags.blink),
+            ("jaw_clench", flags.jaw_clench),
+            ("motion", flags.motion),
+        )
+        if active
+    ]
+    return f"artifact gate: {', '.join(reasons)}" if reasons else "artifact or flatline threshold exceeded"
+
+
 def _ws_path_and_query(websocket: Any) -> tuple[str, dict[str, list[str]]]:
     raw_path = ""
     if hasattr(websocket, "request") and hasattr(websocket.request, "path"):
@@ -180,6 +210,13 @@ class StreamWorker:
     last_sample_at: float = 0.0
     resolve_attempt: int = 0
     next_resolve_at: float = 0.0
+    calibrator: BaselineCalibrator = field(default_factory=BaselineCalibrator)
+    acc_inlet: Any | None = None
+    acc_stream_info: Any | None = None
+    acc_buf: deque[np.ndarray] = field(default_factory=deque)
+    gyro_inlet: Any | None = None
+    gyro_stream_info: Any | None = None
+    gyro_buf: deque[np.ndarray] = field(default_factory=deque)
 
 
 class SessionLogStartupError(RuntimeError):
@@ -243,7 +280,13 @@ class EEGConnectionHub:
         out["raw_eeg"] = clipped.round(4).tolist()
         return out
 
-    def _wrap(self, stream_id: str, features: dict[str, Any]) -> dict[str, Any]:
+    def _wrap(
+        self,
+        stream_id: str,
+        features: dict[str, Any],
+        *,
+        mindfulness: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         state = self.registry.get(stream_id)
         if state is None:
             raise KeyError(stream_id)
@@ -252,6 +295,7 @@ class EEGConnectionHub:
             session_id=state.session_id,
             session_label=state.session_label,
             features=features,
+            mindfulness=mindfulness,
         )
         validate_envelope(envelope, allow_raw=self.config.enable_raw_eeg)
         return envelope
@@ -351,14 +395,60 @@ class EEGConnectionHub:
             streams = await asyncio.to_thread(self._resolve_streams)
         else:
             streams = await asyncio.to_thread(pylsl.resolve_streams, wait_time=wait)
-        discovered = discover_muse_eeg_streams(list(streams))
+        stream_list = list(streams)
+        discovered = discover_muse_eeg_streams(stream_list)
         await self._ensure_workers_from_discovery(discovered)
+        for aux in discover_muse_aux_streams(stream_list, discovered):
+            worker = self.workers.get(aux.parent_stream_id)
+            if worker is None:
+                continue
+            if aux.kind == "acc":
+                worker.acc_stream_info = aux.stream_info
+            elif aux.kind == "gyro":
+                worker.gyro_stream_info = aux.stream_info
+
+    async def _open_aux_inlet(self, stream_info: object, pylsl: Any) -> Any | None:
+        try:
+            return await asyncio.to_thread(pylsl.StreamInlet, stream_info)
+        except Exception:
+            return None
 
     async def _open_pending_inlets(self, pylsl: Any) -> None:
         now = time.monotonic()
         for worker in list(self.workers.values()):
             if worker.inlet is None and now >= worker.next_resolve_at:
                 await self._open_live_inlet(worker, pylsl, now)
+            if worker.acc_inlet is None and worker.acc_stream_info is not None and pylsl is not None:
+                worker.acc_inlet = await self._open_aux_inlet(worker.acc_stream_info, pylsl)
+            if worker.gyro_inlet is None and worker.gyro_stream_info is not None and pylsl is not None:
+                worker.gyro_inlet = await self._open_aux_inlet(worker.gyro_stream_info, pylsl)
+
+    def _poll_aux_inlet(
+        self,
+        inlet: Any | None,
+        buf: deque[np.ndarray],
+        *,
+        max_samples: int = 64,
+    ) -> np.ndarray | None:
+        if inlet is None:
+            return None
+        try:
+            for _ in range(4):
+                chunk, _ = inlet.pull_chunk(timeout=0.0, max_samples=32)
+                if not chunk:
+                    break
+                arr = np.asarray(chunk, dtype=np.float64)
+                if arr.ndim == 1:
+                    arr = arr.reshape(1, -1)
+                if arr.shape[1] < 3:
+                    break
+                for row in arr[:, :3]:
+                    buf.append(row)
+                while len(buf) > max_samples:
+                    buf.popleft()
+        except Exception:
+            return None
+        return np.vstack(buf) if buf else None
 
     async def _resolve_live_streams(self, pylsl: Any) -> None:
         """Full resolve pass: discover then open pending inlets (safe to run as a task)."""
@@ -370,7 +460,14 @@ class EEGConnectionHub:
         if synth:
             t = time.time() - self._t0
             features = synth_features(t, stream_index=stream_index)
-            worker.latest = self._wrap(worker.stream_id, features)
+            mind = synth_mindfulness_state(
+                t,
+                stream_index=stream_index,
+                bands=features["bands"],
+                calibrator=worker.calibrator,
+                now=now,
+            ).to_dict()
+            worker.latest = self._wrap(worker.stream_id, features, mindfulness=mind)
             self.registry.update_frame(
                 worker.stream_id,
                 status=features["quality"]["status"],
@@ -419,10 +516,29 @@ class EEGConnectionHub:
 
             if len(worker.buf) >= required_samples:
                 stacked = np.vstack(worker.buf)
+                acc_arr = self._poll_aux_inlet(worker.acc_inlet, worker.acc_buf)
+                gyro_arr = self._poll_aux_inlet(worker.gyro_inlet, worker.gyro_buf)
+                mind_state = analyze_eeg_window(
+                    stacked,
+                    cfg.sample_rate,
+                    acc=acc_arr,
+                    gyro=gyro_arr,
+                    calibrator=worker.calibrator,
+                    now=now,
+                )
                 features = features_from_buffer(stacked, cfg.sample_rate)
                 features["quality"]["required_samples"] = required_samples
+                if mind_state.artifacts.any_artifact:
+                    features["artifact"] = True
+                    features["drive_safe"] = False
+                    features["quality"]["status"] = "artifact"
+                    features["quality"]["message"] = _artifact_reason(mind_state.artifacts)[:160]
                 features = self._attach_raw_if_enabled(features, stacked)
-                worker.latest = self._wrap(worker.stream_id, features)
+                worker.latest = self._wrap(
+                    worker.stream_id,
+                    features,
+                    mindfulness=mind_state.to_dict(),
+                )
                 self.registry.update_frame(
                     worker.stream_id,
                     status=features["quality"]["status"],
@@ -435,7 +551,8 @@ class EEGConnectionHub:
                     required_samples=required_samples,
                     message="collecting live samples",
                 )
-                worker.latest = self._wrap(worker.stream_id, warming)
+                mind = warming_mindfulness_state(calibrator=worker.calibrator, now=now).to_dict()
+                worker.latest = self._wrap(worker.stream_id, warming, mindfulness=mind)
                 self.registry.update_frame(
                     worker.stream_id,
                     status=warming["quality"]["status"],
@@ -740,6 +857,10 @@ class EEGConnectionHub:
                 await self._handle_sessions(reader, writer, method, raw_path, collected)
                 return
 
+            if _is_calibration_path(unquote(raw_path)) or _is_calibration_path(raw_path):
+                await self._handle_calibration(reader, writer, method, raw_path, query, collected)
+                return
+
             if method != "GET":
                 await self._send_json(
                     writer, HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"}
@@ -761,6 +882,111 @@ class EEGConnectionHub:
                 writer.close()
             except Exception:
                 pass
+
+    async def _handle_calibration(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        method: str,
+        raw_path: str,
+        query: dict[str, list[str]],
+        collected: dict[str, list[str]],
+    ) -> None:
+        if not is_loopback_peer(writer.get_extra_info("peername")):
+            await self._send_json(
+                writer, HTTPStatus.FORBIDDEN, {"error": "calibration is loopback-only"}
+            )
+            return
+
+        route = unquote(raw_path).rstrip("/") or "/"
+        if method == "GET" and route == "/calibration":
+            stream_vals = query.get("stream_id", [])
+            if stream_vals:
+                sid = stream_vals[0]
+                worker = self.workers.get(sid)
+                if worker is None:
+                    await self._send_json(writer, HTTPStatus.NOT_FOUND, {"error": "unknown stream_id"})
+                    return
+                await self._send_json(
+                    writer,
+                    HTTPStatus.OK,
+                    {"stream_id": sid, "calibration": worker.calibrator.status().to_dict()},
+                )
+                return
+            await self._send_json(
+                writer,
+                HTTPStatus.OK,
+                {
+                    "streams": {
+                        sid: w.calibrator.status().to_dict()
+                        for sid, w in sorted(self.workers.items())
+                    }
+                },
+            )
+            return
+
+        if method == "POST" and route in ("/calibration/start", "/calibration/cancel"):
+            body, err = await self._read_body(reader, collected)
+            if err is not None:
+                await self._send_json(writer, err[0], {"error": err[1]})
+                return
+            data: dict[str, Any] = {}
+            if body:
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    await self._send_json(writer, HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"})
+                    return
+                if not isinstance(parsed, dict):
+                    await self._send_json(
+                        writer, HTTPStatus.BAD_REQUEST, {"error": "JSON object required"}
+                    )
+                    return
+                data = parsed
+
+            sid = data.get("stream_id")
+            if sid is None:
+                sids = sorted(self.workers.keys())
+                if not sids:
+                    await self._send_json(writer, HTTPStatus.NOT_FOUND, {"error": "no active streams"})
+                    return
+                sid = sids[0]
+            if not isinstance(sid, str) or sid not in self.workers:
+                await self._send_json(writer, HTTPStatus.NOT_FOUND, {"error": "unknown stream_id"})
+                return
+            worker = self.workers[sid]
+
+            if route == "/calibration/cancel":
+                status = worker.calibrator.cancel()
+                await self._send_json(
+                    writer,
+                    HTTPStatus.OK,
+                    {"stream_id": sid, "calibration": status.to_dict()},
+                )
+                return
+
+            eo = data.get("eyes_open_sec")
+            ec = data.get("eyes_closed_sec")
+            try:
+                eo_val = None if eo is None else float(eo)
+                ec_val = None if ec is None else float(ec)
+                if eo_val is not None and not math.isfinite(eo_val):
+                    raise ValueError("eyes_open_sec must be finite")
+                if ec_val is not None and not math.isfinite(ec_val):
+                    raise ValueError("eyes_closed_sec must be finite")
+                status = worker.calibrator.start(eyes_open_sec=eo_val, eyes_closed_sec=ec_val)
+            except (TypeError, ValueError) as exc:
+                await self._send_json(writer, HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            await self._send_json(
+                writer,
+                HTTPStatus.OK,
+                {"stream_id": sid, "calibration": status.to_dict()},
+            )
+            return
+
+        await self._send_json(writer, HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"})
 
     async def _read_body(
         self,

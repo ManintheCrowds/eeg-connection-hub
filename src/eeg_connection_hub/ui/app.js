@@ -194,7 +194,7 @@
     if (env.stream_id !== state.streamId) return;
     state.latest = f;
     state.latestAt = performance.now();
-    updateLive(f);
+    updateLive(f, env.mindfulness || null);
   }
 
   function isArtifact(f) {
@@ -202,12 +202,12 @@
     return Boolean(f.artifact) || q === "artifact" || (q !== null && q !== "safe");
   }
 
-  function updateLive(f) {
+  function updateLive(f, mind) {
     const bands = f.bands || {};
     const calm = ratio(bands.alpha, bands.theta);
     const focus = ratio(bands.beta, bands.alpha);
     const focusBt = ratio(bands.beta, bands.theta);
-    const gated = isArtifact(f);
+    const gated = isArtifact(f) || Boolean(mind && mind.artifacts && mind.artifacts.any_artifact);
     state.gated = gated;
 
     if (!gated) {
@@ -219,14 +219,134 @@
     $("m-focus").textContent = fmt(focus);
     $("m-focus-bt").textContent = fmt(focusBt);
     drawBands(bands);
+    if (mind && typeof mind === "object") {
+      updateMindfulness(mind);
+    }
 
     const q = f.quality && typeof f.quality === "object" ? f.quality : {};
     $("quality").textContent = "Signal: " + (q.status || "unknown") + (f.source ? " · source " + f.source : "");
     $("cue-status").textContent = gated
-      ? "Cue paused: blink, jaw clench or weak signal detected. Relax and hold still."
+      ? "Cue paused: blink, jaw clench, movement, or weak signal detected. Relax and hold still."
       : "Cue active · smoothed calm cue " + fmt(state.emaCalm);
     $("orb").classList.toggle("gated", gated);
     updateSoundLevel();
+  }
+
+  function updateMindfulness(mind) {
+    const cq = mind.contact_quality;
+    if (cq && cq.channels) {
+      ["TP9", "AF7", "AF8", "TP10"].forEach(function (ch) {
+        const node = $("ch-" + ch);
+        const info = cq.channels[ch];
+        if (!node || !info) return;
+        const st = info.status || "off";
+        ["q-good", "q-fair", "q-poor", "q-off"].forEach(function (cls) {
+          node.classList.toggle(cls, cls === "q-" + st);
+        });
+      });
+      $("contact-summary").textContent =
+        "Contact: " + (cq.overall_status || "off") + " (" + fmt(cq.overall_score, 2) + ")";
+    }
+
+    const art = mind.artifacts;
+    if (art) {
+      const active = [];
+      if (art.flatline) active.push("flatline");
+      if (art.clipping) active.push("clipping");
+      if (art.blink) active.push("blink");
+      if (art.jaw_clench) active.push("jaw clench");
+      if (art.motion) active.push("motion");
+      const imuNote = art.motion_available ? " · IMU active" : " · EEG-only";
+      $("artifact-summary").textContent =
+        (active.length ? "Artifact gate: " + active.join(", ") : "Artifact gate: clear") + imuNote;
+    }
+
+    const cues = mind.cues || {};
+    $("m-iaf").textContent = cues.iaf_hz === null || cues.iaf_hz === undefined ? "–" : fmt(cues.iaf_hz, 2) + " Hz";
+    $("m-faa").textContent = fmt(cues.frontal_alpha_asymmetry, 3);
+    $("m-entropy").textContent = fmt(cues.spectral_entropy, 3);
+
+    const zs = mind.z_scores;
+    $("m-zscores").textContent = zs
+      ? fmt(zs.calm, 2) + " / " + fmt(zs.focus, 2) + " / " + fmt(zs.alpha, 2)
+      : "uncalibrated";
+
+    if (mind.calibration) {
+      updateCalibrationUi(mind.calibration);
+    }
+
+    if (mind.spectrogram && Array.isArray(mind.spectrogram.bins)) {
+      drawSpectrogramColumn(mind.spectrogram.bins);
+    }
+  }
+
+  function updateCalibrationUi(cal) {
+    const phase = cal.phase || "idle";
+    const active = phase === "eyes_open" || phase === "eyes_closed";
+    $("cal-start").disabled = active;
+    $("cal-cancel").disabled = phase === "idle";
+    if (phase === "eyes_open") {
+      $("cal-status").textContent = "Baseline (eyes open): " + Math.ceil(cal.remaining_sec || 0) + "s left";
+    } else if (phase === "eyes_closed") {
+      $("cal-status").textContent = "Baseline (eyes closed): " + Math.ceil(cal.remaining_sec || 0) + "s left";
+    } else if (phase === "complete") {
+      $("cal-status").textContent = cal.baseline_ready ? "Personal baseline ready" : "Baseline finished (low clean data)";
+    } else {
+      $("cal-status").textContent = "Baseline: idle";
+    }
+  }
+
+  function specColor(v) {
+    const x = Math.max(0, Math.min(1, Number(v) || 0));
+    const r = Math.round(11 + 215 * Math.pow(x, 1.8));
+    const g = Math.round(18 + 180 * Math.pow(x, 0.9));
+    const b = Math.round(28 + 150 * Math.sin(x * Math.PI * 0.85));
+    return "rgb(" + r + "," + g + "," + b + ")";
+  }
+
+  function drawSpectrogramColumn(bins) {
+    const canvas = $("spectrogram");
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    const colW = 3;
+    ctx.drawImage(canvas, colW, 0, w - colW, h, 0, 0, w - colW, h);
+    const n = bins.length;
+    if (!n) return;
+    const binH = h / n;
+    for (let i = 0; i < n; i++) {
+      ctx.fillStyle = specColor(bins[i]);
+      const y = h - (i + 1) * binH;
+      ctx.fillRect(w - colW, y, colW, Math.ceil(binH));
+    }
+  }
+
+  async function startCalibration() {
+    const payload = state.streamId ? { stream_id: state.streamId } : {};
+    const res = await api("/calibration/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok && res.body && res.body.calibration) {
+      updateCalibrationUi(res.body.calibration);
+    } else {
+      $("cal-status").textContent = (res.body && res.body.error) || "Could not start baseline.";
+    }
+  }
+
+  async function cancelCalibration() {
+    const payload = state.streamId ? { stream_id: state.streamId } : {};
+    const res = await api("/calibration/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok && res.body && res.body.calibration) {
+      updateCalibrationUi(res.body.calibration);
+    }
   }
 
   function drawBands(bands) {
@@ -768,6 +888,8 @@
     });
     $("session-start").addEventListener("click", startRecording);
     $("session-stop").addEventListener("click", stopRecording);
+    $("cal-start").addEventListener("click", startCalibration);
+    $("cal-cancel").addEventListener("click", cancelCalibration);
     requestAnimationFrame(animateOrb);
 
     const cfg = await api("/ui/config.json");

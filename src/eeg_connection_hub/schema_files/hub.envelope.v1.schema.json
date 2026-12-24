@@ -33,6 +33,9 @@
     },
     "features": {
       "$ref": "enthea.muse.features.v1.schema.json"
+    },
+    "mindfulness": {
+      "$ref": "mindfulness.state.v1.schema.json"
     }
   }
 }
