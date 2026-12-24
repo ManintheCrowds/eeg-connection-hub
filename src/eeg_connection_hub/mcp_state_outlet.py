@@ -369,11 +369,12 @@ class DerivedStateStore:
     def get_state(self, stream_id: str) -> dict[str, Any] | None:
         with self._lock:
             state = self._states.get(stream_id)
-            return copy.deepcopy(state) if state is not None else None
+        return copy.deepcopy(state) if state is not None else None
 
     def get_all_states(self) -> dict[str, dict[str, Any]]:
         with self._lock:
-            return {sid: copy.deepcopy(self._states[sid]) for sid in sorted(self._states)}
+            snapshot = list(self._states.items())
+        return {sid: copy.deepcopy(state) for sid, state in sorted(snapshot)}
 
 
 class PassiveBCIMCPServer:
