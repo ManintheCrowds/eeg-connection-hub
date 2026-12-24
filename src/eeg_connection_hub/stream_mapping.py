@@ -1,6 +1,6 @@
 # PURPOSE: Validate Muse channel mapping and LSL chunk timestamps per stream.
 # DEPENDENCIES: numpy, lsl_metadata, features
-"""Live stream mapping and timestamp validation."""
+"""Live stream mapping, LSL hardware contract constants, and timestamp validation."""
 
 from __future__ import annotations
 
@@ -15,6 +15,14 @@ from eeg_connection_hub.lsl_metadata import (
     stream_channel_names,
     stream_sample_rate,
 )
+
+# Canonical LSL hardware contract constants (see docs/LSL_HARDWARE_CONTRACT.md).
+REQUIRED_EEG_CHANNELS: tuple[str, str, str, str] = EEG_CHANNELS
+EEG_SAMPLE_RATE_HZ: float = 256.0
+IMU_SAMPLE_RATE_HZ: float = 52.0
+PPG_SAMPLE_RATE_HZ: float = 64.0
+MAX_TIMESTAMP_AGE_SEC: float = 1.0
+MAX_TIMESTAMP_FUTURE_SKEW_SEC: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -59,8 +67,8 @@ def validate_lsl_chunk_timestamps(
     *,
     sample_count: int,
     now: float,
-    max_age: float = 1.0,
-    max_future: float = 0.25,
+    max_age: float = MAX_TIMESTAMP_AGE_SEC,
+    max_future: float = MAX_TIMESTAMP_FUTURE_SKEW_SEC,
 ) -> float:
     """Reject empty, stale, future, mismatched, or unordered LSL sample times."""
     if sample_count <= 0 or len(timestamps) != sample_count:

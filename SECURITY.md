@@ -83,6 +83,36 @@ When `--log-sessions` is set, `/sessions*` serves stored session history on the 
   `sessionStorage` or IndexedDB. `tests/test_ui_guardrails.py` checks these properties, the
   vendored uPlot hashes, auth, headers and wheel packaging.
 
+## Passive-BCI MCP state outlet (read-only, loopback-only)
+
+`eeg_connection_hub.mcp_state_outlet` (CLI `eeg-hub-mcp` or `eeg-hub --mcp-port <port>`)
+exposes only derived, non-raw passive-BCI state to local agents:
+
+- **Strictly read-only** — exposes only read-only MCP tools (`list_streams`,
+  `get_passive_bci_state`, `get_contact_quality`, `get_cue_flags`) and read-only `eeg://`
+  resources. All unknown or mutating MCP methods/tools are rejected fail-closed.
+- **No raw EEG (fail-closed)** — `extract_passive_bci_state()` and every MCP response check
+  recursively reject `raw_eeg` / `raw_samples` / `raw_waveforms` keys fail-closed. Even when
+  `eeg-hub --enable-raw-eeg` is active for the local WebSocket UI, raw samples are stripped before
+  updating the MCP derived-state store and are never exposed via MCP.
+- **Loopback-only transport** — `--transport stdio` opens zero network sockets. Optional HTTP
+  JSON-RPC (`--transport http` or `eeg-hub --mcp-port`) refuses any non-loopback bind host
+  fail-closed (always binds `127.0.0.1` on `eeg-hub`, even when `--allow-lan` is set), rejects
+  non-loopback peers, enforces single loopback `Host` and `Origin` headers (HTTP 400/403),
+  requires `Content-Type: application/json` on `POST /mcp` (HTTP 415), caps request bodies at
+  64 KiB (HTTP 413), and sets `Cache-Control: no-store` / `X-Content-Type-Options: nosniff` /
+  `X-Frame-Options: DENY`.
+- **Bounded HTTP resources** — each accepted HTTP MCP connection gets a per-socket request
+  timeout (default 5.0 s, must be `> 0`), so a slow or stalled local client is disconnected
+  instead of holding a worker thread and file descriptor open indefinitely; timeouts and
+  disconnects close the connection quietly. At most 32 connections are served concurrently by
+  default (must be `>= 1`); the cap is checked with a non-blocking semaphore before any worker
+  thread starts, and connections beyond the cap immediately receive
+  `HTTP 503 Service Unavailable` with `Connection: close` and the security headers above.
+  Every served connection releases its slot when it finishes, times out, or disconnects.
+- **Async outside the DSP loop** — MCP reads copy an in-memory snapshot protected by a short lock
+  and never block or execute inside the `<200 ms` deterministic local DSP path.
+
 ## Raw EEG opt-in
 
 - `--enable-raw-eeg` refused when bind address is not loopback.

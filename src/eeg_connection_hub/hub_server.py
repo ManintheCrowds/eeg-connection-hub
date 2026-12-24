@@ -14,6 +14,7 @@ import math
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -31,6 +32,13 @@ from eeg_connection_hub.lsl_discovery import (
     DiscoveredStream,
     discover_muse_aux_streams,
     discover_muse_eeg_streams,
+)
+from eeg_connection_hub.mcp_state_outlet import (
+    DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS,
+    DEFAULT_MCP_REQUEST_TIMEOUT_S,
+    DerivedStateStore,
+    LoopbackMCPHTTPServer,
+    PassiveBCIMCPServer,
 )
 from eeg_connection_hub.mindfulness_dsp import (
     ArtifactFlags,
@@ -250,6 +258,7 @@ class EEGConnectionHub:
         self._resolve_task: asyncio.Task[None] | None = None
         self.session_logger: SessionLogger | None = None
         self._recorded_frames: dict[str, dict[str, Any]] = {}
+        self.derived_state_store = DerivedStateStore()
         if config.log_sessions:
             self.session_logger = SessionLogger(
                 config.log_dir or None,
@@ -298,6 +307,17 @@ class EEGConnectionHub:
             mindfulness=mindfulness,
         )
         validate_envelope(envelope, allow_raw=self.config.enable_raw_eeg)
+        derived_features = (
+            {k: v for k, v in features.items() if k != "raw_eeg"}
+            if "raw_eeg" in features
+            else features
+        )
+        derived_envelope = (
+            {**envelope, "features": derived_features}
+            if derived_features is not features
+            else envelope
+        )
+        self.derived_state_store.update_from_envelope(derived_envelope)
         return envelope
 
     async def _ensure_workers_from_discovery(self, discovered: list[DiscoveredStream]) -> None:
@@ -1376,24 +1396,53 @@ class EEGConnectionHub:
             serve = importlib.import_module("websockets.server").serve
             process_request = self.process_request_legacy
 
+        mcp_http: LoopbackMCPHTTPServer | None = None
+        mcp_thread: threading.Thread | None = None
+        if self.config.mcp_port > 0:
+            # Always loopback-only (127.0.0.1), even when --allow-lan is enabled.
+            mcp_http = LoopbackMCPHTTPServer(
+                PassiveBCIMCPServer(self.derived_state_store),
+                host="127.0.0.1",
+                port=self.config.mcp_port,
+                request_timeout=DEFAULT_MCP_REQUEST_TIMEOUT_S,
+                max_concurrent_connections=DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS,
+            )
+            mcp_thread = threading.Thread(
+                target=mcp_http.serve_forever,
+                name="eeg-hub-mcp-http",
+                daemon=True,
+            )
+            mcp_thread.start()
+            logger.info(
+                "passive-BCI MCP outlet enabled (read-only, loopback-only) http://127.0.0.1:%s/mcp",
+                self.config.mcp_port,
+            )
+
         http_server = await asyncio.start_server(
             self.http_handler,
             self.config.host,
             self.config.http_port,
         )
-        async with serve(
-            self.ws_handler,
-            self.config.host,
-            self.config.ws_port,
-            process_request=process_request,
-        ):
-            async with http_server:
-                logger.info(
-                    "eeg-connection-hub ws://%s:%s http://%s:%s synth=%s",
-                    self.config.host,
-                    self.config.ws_port,
-                    self.config.host,
-                    self.config.http_port,
-                    self.config.synth_streams,
-                )
-                await self.broadcast_loop()
+        try:
+            async with serve(
+                self.ws_handler,
+                self.config.host,
+                self.config.ws_port,
+                process_request=process_request,
+            ):
+                async with http_server:
+                    logger.info(
+                        "eeg-connection-hub ws://%s:%s http://%s:%s synth=%s",
+                        self.config.host,
+                        self.config.ws_port,
+                        self.config.host,
+                        self.config.http_port,
+                        self.config.synth_streams,
+                    )
+                    await self.broadcast_loop()
+        finally:
+            if mcp_http is not None:
+                mcp_http.shutdown()
+                mcp_http.server_close()
+            if mcp_thread is not None:
+                mcp_thread.join(timeout=2.0)

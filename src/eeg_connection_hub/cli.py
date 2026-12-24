@@ -159,6 +159,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Keep it outside repos and cloud-synced folders.",
     )
     parser.add_argument(
+        "--mcp-port",
+        type=int,
+        default=0,
+        help="Enable read-only loopback-only (127.0.0.1) passive-BCI MCP HTTP outlet on this port (0 = off)",
+    )
+    parser.add_argument(
         "--session-retention-days",
         type=int,
         default=90,
@@ -226,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             log_sessions=args.log_sessions,
             log_dir=args.log_dir,
             session_retention_days=args.session_retention_days,
+            mcp_port=args.mcp_port,
         )
     except ValueError as exc:
         print(f"Config error: {exc}", file=sys.stderr)
