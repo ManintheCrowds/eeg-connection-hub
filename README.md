@@ -124,6 +124,7 @@ from this computer. The page never stores tokens or session data in the browser.
 ## Docs
 
 - [ARCHITECTURE.md](ARCHITECTURE.md)
+- [docs/LSL_HARDWARE_CONTRACT.md](docs/LSL_HARDWARE_CONTRACT.md) — DIY ADS1299 / Muse LSL wire contract (`256 Hz` EEG, `52 Hz` IMU, `64 Hz` PPG, `--lsltime` / `>0.25 s` timestamp rules)
 - [PRIVACY.md](PRIVACY.md)
 - [SECURITY.md](SECURITY.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
