@@ -34,6 +34,22 @@ def main() -> None:
     print(f"schemas: {SCHEMA_DIR}")
     print("wheel smoke OK: synthetic envelope validated from installed package data")
     check_ui_bundle()
+    from eeg_connection_hub.mcp_state_outlet import DerivedStateStore, PassiveBCIMCPServer
+
+    store = DerivedStateStore()
+    store.update_from_envelope(env)
+    mcp = PassiveBCIMCPServer(store)
+    resp = mcp.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "get_passive_bci_state", "arguments": {"stream_id": "muse-synth-1"}},
+        }
+    )
+    if resp is None or "error" in resp:
+        raise SystemExit(f"wheel smoke FAILED: MCP state outlet error: {resp}")
+    print("wheel smoke OK: read-only passive-BCI MCP state outlet verified")
 
 
 if __name__ == "__main__":
