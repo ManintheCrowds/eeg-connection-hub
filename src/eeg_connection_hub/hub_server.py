@@ -34,6 +34,8 @@ from eeg_connection_hub.lsl_discovery import (
     discover_muse_eeg_streams,
 )
 from eeg_connection_hub.mcp_state_outlet import (
+    DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS,
+    DEFAULT_MCP_REQUEST_TIMEOUT_S,
     DerivedStateStore,
     LoopbackMCPHTTPServer,
     PassiveBCIMCPServer,
@@ -1402,6 +1404,8 @@ class EEGConnectionHub:
                 PassiveBCIMCPServer(self.derived_state_store),
                 host="127.0.0.1",
                 port=self.config.mcp_port,
+                request_timeout=DEFAULT_MCP_REQUEST_TIMEOUT_S,
+                max_concurrent_connections=DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS,
             )
             mcp_thread = threading.Thread(
                 target=mcp_http.serve_forever,

@@ -102,6 +102,14 @@ exposes only derived, non-raw passive-BCI state to local agents:
   requires `Content-Type: application/json` on `POST /mcp` (HTTP 415), caps request bodies at
   64 KiB (HTTP 413), and sets `Cache-Control: no-store` / `X-Content-Type-Options: nosniff` /
   `X-Frame-Options: DENY`.
+- **Bounded HTTP resources** — each accepted HTTP MCP connection gets a per-socket request
+  timeout (default 5.0 s, must be `> 0`), so a slow or stalled local client is disconnected
+  instead of holding a worker thread and file descriptor open indefinitely; timeouts and
+  disconnects close the connection quietly. At most 32 connections are served concurrently by
+  default (must be `>= 1`); the cap is checked with a non-blocking semaphore before any worker
+  thread starts, and connections beyond the cap immediately receive
+  `HTTP 503 Service Unavailable` with `Connection: close` and the security headers above.
+  Every served connection releases its slot when it finishes, times out, or disconnects.
 - **Async outside the DSP loop** — MCP reads copy an in-memory snapshot protected by a short lock
   and never block or execute inside the `<200 ms` deterministic local DSP path.
 

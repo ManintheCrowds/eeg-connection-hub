@@ -634,8 +634,50 @@ def serve_stdio(
     return 0
 
 
+DEFAULT_MCP_REQUEST_TIMEOUT_S = 5.0
+DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS = 32
+
+_OVER_CAPACITY_BODY = b'{"error":"too many concurrent connections"}'
+_OVER_CAPACITY_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Connection: close\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
+    b"X-Frame-Options: DENY\r\n"
+    b"Referrer-Policy: no-referrer\r\n"
+    b"Retry-After: 1\r\n"
+    b"Content-Type: application/json\r\n"
+    b"Content-Length: " + str(len(_OVER_CAPACITY_BODY)).encode("ascii") + b"\r\n"
+    b"\r\n" + _OVER_CAPACITY_BODY
+)
+
+
+def _validate_request_timeout(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("request_timeout must be a positive number of seconds")
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("request_timeout must be a positive number of seconds")
+    return timeout
+
+
+def _validate_max_concurrent_connections(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("max_concurrent_connections must be an integer >= 1")
+    return value
+
+
 class LoopbackMCPHTTPServer(ThreadingHTTPServer):
-    """Loopback-only HTTP JSON-RPC MCP server with strict Host/Origin/Content-Type guards."""
+    """Loopback-only HTTP JSON-RPC MCP server with strict Host/Origin/Content-Type guards.
+
+    Resource limits: every accepted client socket gets ``request_timeout`` seconds
+    (default 5.0) so slow or stalled local clients cannot hold a worker thread or
+    file descriptor open indefinitely, and at most ``max_concurrent_connections``
+    (default 32) connections are served at once. The cap is enforced with a
+    non-blocking semaphore in :meth:`process_request` before any worker thread is
+    spawned; connections beyond the cap get an immediate ``503 Service
+    Unavailable`` and are closed.
+    """
 
     allow_reuse_address = True
     daemon_threads = True
@@ -646,10 +688,84 @@ class LoopbackMCPHTTPServer(ThreadingHTTPServer):
         *,
         host: str = "127.0.0.1",
         port: int = 8767,
+        request_timeout: float = DEFAULT_MCP_REQUEST_TIMEOUT_S,
+        max_concurrent_connections: int = DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS,
     ) -> None:
         bound_host = require_loopback_host(host)
+        self.request_timeout = _validate_request_timeout(request_timeout)
+        self.max_concurrent_connections = _validate_max_concurrent_connections(
+            max_concurrent_connections
+        )
+        self._connection_slots = threading.BoundedSemaphore(self.max_concurrent_connections)
+        self._active_lock = threading.Lock()
+        self._active_connections = 0
         self.mcp_server = mcp_server
         super().__init__((bound_host, port), _LoopbackMCPRequestHandler)
+
+    @property
+    def active_connections(self) -> int:
+        """Number of accepted connections currently holding a connection slot."""
+        with self._active_lock:
+            return self._active_connections
+
+    def get_request(self) -> tuple[Any, Any]:
+        request, client_address = super().get_request()
+        request.settimeout(self.request_timeout)
+        return request, client_address
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # Runs on the accept loop: never block here and never spawn a thread
+        # for a connection beyond the cap.
+        if not self._connection_slots.acquire(blocking=False):
+            self._reject_over_capacity(request)
+            return
+        with self._active_lock:
+            self._active_connections += 1
+        try:
+            worker = threading.Thread(
+                target=self._process_request_limited,
+                args=(request, client_address),
+                name="mcp-http-client",
+                daemon=self.daemon_threads,
+            )
+            worker.start()
+        except Exception:
+            self._release_slot()
+            self.shutdown_request(request)
+            raise
+
+    def _process_request_limited(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._release_slot()
+
+    def _release_slot(self) -> None:
+        with self._active_lock:
+            self._active_connections -= 1
+        self._connection_slots.release()
+
+    def _reject_over_capacity(self, request: Any) -> None:
+        try:
+            # Short timeout so a non-reading client cannot stall the accept loop.
+            request.settimeout(min(self.request_timeout, 1.0))
+            request.sendall(_OVER_CAPACITY_RESPONSE)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            logger.debug("mcp http client timed out or disconnected")
+            return
+        super().handle_error(request, client_address)
 
 
 class _LoopbackMCPRequestHandler(BaseHTTPRequestHandler):

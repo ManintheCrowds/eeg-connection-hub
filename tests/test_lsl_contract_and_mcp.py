@@ -9,6 +9,7 @@ import http.client
 import io
 import json
 import pathlib
+import socket
 import threading
 import time
 from typing import Any
@@ -20,6 +21,8 @@ from eeg_connection_hub.config import HubConfig
 from eeg_connection_hub.features import EEG_CHANNELS, features_from_buffer, synth_features
 from eeg_connection_hub.hub_server import EEGConnectionHub
 from eeg_connection_hub.mcp_state_outlet import (
+    DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS,
+    DEFAULT_MCP_REQUEST_TIMEOUT_S,
     MAX_HTTP_BODY_BYTES,
     MCP_PROTOCOL_VERSION,
     PASSIVE_BCI_SCHEMA,
@@ -593,3 +596,162 @@ class TestConcurrentMCPAndDSPLatency:
 
         max_ms = max(latencies_ms)
         assert max_ms < 200.0, f"DSP + snapshot update exceeded 200 ms: max={max_ms:.2f} ms"
+
+
+def _start_http_server(server: LoopbackMCPHTTPServer) -> threading.Thread:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return thread
+
+
+def _stop_http_server(server: LoopbackMCPHTTPServer, thread: threading.Thread) -> None:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=2.0)
+
+
+def _wait_until(predicate: Any, timeout: float = 3.0, interval: float = 0.01) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def _open_stalled_socket(port: int) -> socket.socket:
+    """Connect and send an incomplete request (no terminating blank line)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+    sock.sendall(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+    return sock
+
+
+def _mcp_worker_threads() -> int:
+    return sum(1 for t in threading.enumerate() if t.name == "mcp-http-client")
+
+
+def _post_mcp_tools_list(port: int) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
+        conn.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+class TestLoopbackHTTPMCPResourceLimits:
+    def test_defaults_and_validation(self) -> None:
+        store = DerivedStateStore()
+        server = LoopbackMCPHTTPServer(PassiveBCIMCPServer(store), host="127.0.0.1", port=0)
+        try:
+            assert server.request_timeout == DEFAULT_MCP_REQUEST_TIMEOUT_S == 5.0
+            assert server.max_concurrent_connections == DEFAULT_MCP_MAX_CONCURRENT_CONNECTIONS == 32
+            assert server.active_connections == 0
+        finally:
+            server.server_close()
+        for bad_timeout in (0, -1.0, float("nan"), float("inf"), True, "5"):
+            with pytest.raises(ValueError, match="request_timeout"):
+                LoopbackMCPHTTPServer(
+                    PassiveBCIMCPServer(store),
+                    port=0,
+                    request_timeout=bad_timeout,  # type: ignore[arg-type]
+                )
+        for bad_cap in (0, -3, 1.5, True, "2"):
+            with pytest.raises(ValueError, match="max_concurrent_connections"):
+                LoopbackMCPHTTPServer(
+                    PassiveBCIMCPServer(store),
+                    port=0,
+                    max_concurrent_connections=bad_cap,  # type: ignore[arg-type]
+                )
+
+    def test_stalled_connection_times_out_and_releases_slot(self) -> None:
+        store = DerivedStateStore()
+        store.update_from_envelope(_make_calibrated_envelope())
+        server = LoopbackMCPHTTPServer(
+            PassiveBCIMCPServer(store),
+            host="127.0.0.1",
+            port=0,
+            request_timeout=0.25,
+            max_concurrent_connections=1,
+        )
+        port = server.server_address[1]
+        thread = _start_http_server(server)
+        stalled: socket.socket | None = None
+        try:
+            t0 = time.monotonic()
+            stalled = _open_stalled_socket(port)
+            assert _wait_until(lambda: server.active_connections == 1)
+            stalled.settimeout(3.0)
+            # Server closes the stalled socket once the request timeout elapses.
+            assert stalled.recv(4096) == b""
+            elapsed = time.monotonic() - t0
+            assert 0.2 <= elapsed < 2.5, f"stalled socket closed after {elapsed:.2f}s"
+            assert _wait_until(lambda: server.active_connections == 0)
+            # Slot is free again: with a cap of 1, a valid request succeeds.
+            status, payload = _post_mcp_tools_list(port)
+            assert status == 200
+            assert payload["id"] == 1
+            assert _wait_until(lambda: server.active_connections == 0)
+        finally:
+            if stalled is not None:
+                stalled.close()
+            _stop_http_server(server, thread)
+
+    def test_connection_cap_returns_503_without_extra_threads(self) -> None:
+        store = DerivedStateStore()
+        store.update_from_envelope(_make_calibrated_envelope())
+        server = LoopbackMCPHTTPServer(
+            PassiveBCIMCPServer(store),
+            host="127.0.0.1",
+            port=0,
+            request_timeout=5.0,
+            max_concurrent_connections=2,
+        )
+        port = server.server_address[1]
+        thread = _start_http_server(server)
+        stalled: list[socket.socket] = []
+        baseline_workers = _mcp_worker_threads()
+        try:
+            for _ in range(2):
+                stalled.append(_open_stalled_socket(port))
+            assert _wait_until(lambda: server.active_connections == 2)
+            assert _wait_until(lambda: _mcp_worker_threads() == baseline_workers + 2)
+
+            third = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                t0 = time.monotonic()
+                chunks: list[bytes] = []
+                while True:
+                    chunk = third.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                elapsed = time.monotonic() - t0
+            finally:
+                third.close()
+            response = b"".join(chunks)
+            assert response.startswith(b"HTTP/1.1 503 Service Unavailable\r\n")
+            assert b"\r\nConnection: close\r\n" in response
+            assert b"\r\nX-Content-Type-Options: nosniff\r\n" in response
+            assert b"\r\nCache-Control: no-store\r\n" in response
+            assert elapsed < 2.0, f"503 rejection took {elapsed:.2f}s"
+            # Rejected connection never spawned a worker thread or took a slot.
+            assert _mcp_worker_threads() == baseline_workers + 2
+            assert server.active_connections == 2
+
+            # Release the stalled sockets; their slots must be freed.
+            for sock in stalled:
+                sock.close()
+            stalled.clear()
+            assert _wait_until(lambda: server.active_connections == 0)
+            assert _wait_until(lambda: _mcp_worker_threads() == baseline_workers)
+
+            status, payload = _post_mcp_tools_list(port)
+            assert status == 200
+            assert payload["id"] == 1
+        finally:
+            for sock in stalled:
+                sock.close()
+            _stop_http_server(server, thread)
