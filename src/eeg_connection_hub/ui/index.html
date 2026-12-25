@@ -19,6 +19,8 @@
     </p>
   </header>
 
+  <p id="page-status" class="page-status hidden" role="alert"></p>
+
   <section id="auth-panel" class="panel hidden" aria-labelledby="auth-title">
     <h2 id="auth-title">Unlock this page</h2>
     <p>This hub requires its access token. The token is sent once and kept only in a
@@ -32,6 +34,31 @@
   </section>
 
   <main id="app" class="hidden">
+    <section id="data-path" class="strip" aria-labelledby="strip-title">
+      <h2 id="strip-title" class="sr-only">Data path from the headband to local agents</h2>
+      <div class="lane lane-organic" aria-label="Organic lane: headband and derived cues">
+        <span class="lane-name">Organic</span>
+        <span id="dp-source" class="badge src-none">Source: waiting</span>
+        <span id="dp-stream" class="badge hw-waiting">Stream: waiting</span>
+        <span id="dp-age" class="badge">Last frame: –</span>
+        <span id="dp-drive" class="badge gate-closed">Drive gate: closed</span>
+        <span class="controls-readout" aria-label="Derived control values">
+          <span>dose <b id="dp-dose">–</b></span>
+          <span>speed <b id="dp-speed">–</b></span>
+          <span>cplx <b id="dp-cplx">–</b></span>
+          <span>pulse <b id="dp-pulse">–</b></span>
+        </span>
+      </div>
+      <div class="lane lane-synth" aria-label="Synth lane: local agent outlet">
+        <span class="lane-name">Synth</span>
+        <span id="dp-mcp" class="badge mcp-off">Agent outlet: checking…</span>
+        <span id="dp-mcp-read" class="badge">Last agent read: –</span>
+        <span id="dp-mcp-conns" class="badge">Open agent connections: –</span>
+        <button id="mcp-gate" type="button" aria-pressed="false" disabled>Pause agent outlet</button>
+        <span id="mcp-gate-msg" class="msg" role="status"></span>
+      </div>
+    </section>
+
     <section class="panel controls" aria-label="Session controls">
       <label for="stream-select">Stream</label>
       <select id="stream-select"></select>
@@ -42,17 +69,27 @@
         <option value="drone">soft drone</option>
         <option value="chime">chime</option>
       </select>
+      <button id="eyes-closed-toggle" type="button" aria-pressed="false">Eyes-closed mode: off</button>
       <button id="session-start" type="button">Start recording</button>
       <button id="session-stop" type="button" disabled>Stop recording</button>
       <span id="session-msg" class="msg" role="status"></span>
-      <button id="cal-start" type="button">Start 2-min baseline</button>
-      <button id="cal-cancel" type="button" disabled>Cancel baseline</button>
-      <span id="cal-status" class="msg" role="status">Baseline: idle</span>
+    </section>
+
+    <section class="panel baseline" aria-labelledby="baseline-title">
+      <h2 id="baseline-title">Personal baseline (2 minutes)</h2>
+      <div class="controls">
+        <button id="cal-start" type="button">Start 2-min baseline</button>
+        <button id="cal-cancel" type="button" disabled>Cancel baseline</button>
+        <span id="cal-status" class="msg" role="status">Baseline: idle</span>
+      </div>
+      <progress id="cal-progress" class="cal-progress" max="1" value="0" aria-label="Overall baseline progress"></progress>
+      <p id="cal-phase-prompt" class="phase-prompt" role="status"></p>
+      <p id="cal-skipped" class="hint"></p>
     </section>
 
     <section class="grid">
-      <div class="panel cue" aria-labelledby="cue-title">
-        <h2 id="cue-title">Eyes-closed cue</h2>
+      <div class="panel cue orb-panel" aria-labelledby="cue-title">
+        <h2 id="cue-title">Breathing guide</h2>
         <svg id="orb" viewBox="0 0 200 200" width="220" height="220" role="img"
              aria-label="Breathing orb that follows the smoothed calm cue">
           <circle class="orb-guide" cx="100" cy="100" r="88"></circle>
@@ -74,26 +111,37 @@
           <circle class="head-outline" cx="100" cy="106" r="74"></circle>
           <g id="ch-AF7" class="electrode q-off">
             <circle cx="62" cy="54" r="17"></circle>
-            <text x="62" y="58" text-anchor="middle">AF7</text>
+            <text x="62" y="55" text-anchor="middle">AF7</text>
+            <text class="electrode-glyph" x="62" y="66" text-anchor="middle">×</text>
           </g>
           <g id="ch-AF8" class="electrode q-off">
             <circle cx="138" cy="54" r="17"></circle>
-            <text x="138" y="58" text-anchor="middle">AF8</text>
+            <text x="138" y="55" text-anchor="middle">AF8</text>
+            <text class="electrode-glyph" x="138" y="66" text-anchor="middle">×</text>
           </g>
           <g id="ch-TP9" class="electrode q-off">
             <circle cx="38" cy="134" r="17"></circle>
-            <text x="38" y="138" text-anchor="middle">TP9</text>
+            <text x="38" y="135" text-anchor="middle">TP9</text>
+            <text class="electrode-glyph" x="38" y="146" text-anchor="middle">×</text>
           </g>
           <g id="ch-TP10" class="electrode q-off">
             <circle cx="162" cy="134" r="17"></circle>
-            <text x="162" y="138" text-anchor="middle">TP10</text>
+            <text x="162" y="135" text-anchor="middle">TP10</text>
+            <text class="electrode-glyph" x="162" y="146" text-anchor="middle">×</text>
           </g>
         </svg>
+        <ul class="legend" aria-label="Contact quality legend">
+          <li><span class="swatch q-good" aria-hidden="true">✓</span> good (solid ring)</li>
+          <li><span class="swatch q-fair" aria-hidden="true">~</span> fair (dashed ring)</li>
+          <li><span class="swatch q-poor" aria-hidden="true">!</span> poor (dotted ring)</li>
+          <li><span class="swatch q-off" aria-hidden="true">×</span> off (no signal)</li>
+        </ul>
         <p id="contact-summary" class="msg" role="status">Contact: waiting…</p>
+        <ul id="contact-list" class="sr-only" aria-live="polite" aria-label="Contact quality per electrode"></ul>
         <p id="artifact-summary" class="hint" role="status">Artifact gate: waiting…</p>
       </div>
 
-      <div class="panel" aria-labelledby="live-title">
+      <div class="panel live-panel" aria-labelledby="live-title">
         <h2 id="live-title">Live cues</h2>
         <dl class="metrics">
           <dt>Calm cue (alpha / theta)</dt>
@@ -111,7 +159,15 @@
           <dt>Baseline z-scores (calm / focus / alpha)</dt>
           <dd id="m-zscores">–</dd>
         </dl>
-        <h3>Band powers (relative)</h3>
+        <p id="quality" class="msg" role="status"></p>
+      </div>
+    </section>
+
+    <details id="operator-drawer" class="panel drawer">
+      <summary>Operator / Lab: band powers, spectrogram, session summary and trends</summary>
+
+      <div class="panel inner" aria-labelledby="bands-title">
+        <h3 id="bands-title">Band powers (relative)</h3>
         <svg id="bands" viewBox="0 0 320 120" width="320" height="120" role="img"
              aria-label="Relative delta, theta, alpha and beta band powers">
           <g id="band-bars"></g>
@@ -121,31 +177,36 @@
           <canvas id="spectrogram" width="320" height="120" role="img"
                   aria-label="Scrolling frequency spectrogram from 1 to 30 Hz"></canvas>
           <div class="spec-axis" aria-hidden="true">
-            <span>30 Hz</span>
-            <span>12 Hz</span>
-            <span>8 Hz</span>
-            <span>1 Hz</span>
+            <span class="tick tick-30">30 Hz</span>
+            <span class="tick tick-12">12 Hz</span>
+            <span class="tick tick-8">8 Hz</span>
+            <span class="tick tick-1">1 Hz</span>
           </div>
         </div>
-        <p id="quality" class="msg"></p>
+        <div class="spec-legend" aria-label="Spectrogram colour scale">
+          <span>low</span>
+          <span class="spec-ramp" aria-hidden="true"></span>
+          <span>high</span>
+          <span class="hint">Each column is scaled to its own peak over 40 dB. Time scrolls left; newest on the right.</span>
+        </div>
       </div>
-    </section>
 
-    <section id="summary-panel" class="panel hidden" aria-labelledby="summary-title">
-      <h2 id="summary-title">Session summary: time in each personal cue</h2>
-      <p class="hint">Each recorded second is labelled by comparing it with your own
-        recent sessions on this computer. Personal cue labels only.</p>
-      <div id="summary-body"></div>
-      <h3>This session over time</h3>
-      <div id="session-chart" class="chart"></div>
-    </section>
+      <section id="summary-panel" class="panel inner hidden" aria-labelledby="summary-title">
+        <h2 id="summary-title">Session summary: time in each personal cue</h2>
+        <p class="hint">Each recorded second is labelled by comparing it with your own
+          recent sessions on this computer. Personal cue labels only.</p>
+        <div id="summary-body"></div>
+        <h3>This session over time</h3>
+        <div id="session-chart" class="chart"></div>
+      </section>
 
-    <section class="panel" aria-labelledby="trends-title">
-      <h2 id="trends-title">Trends across sessions</h2>
-      <p id="trends-msg" class="msg" role="status"></p>
-      <div id="trends-chart" class="chart"></div>
-      <div id="trends-table"></div>
-    </section>
+      <section class="panel inner" aria-labelledby="trends-title">
+        <h2 id="trends-title">Trends across sessions</h2>
+        <p id="trends-msg" class="msg" role="status"></p>
+        <div id="trends-chart" class="chart"></div>
+        <div id="trends-table"></div>
+      </section>
+    </details>
   </main>
 
   <noscript>This page needs JavaScript. It runs entirely on this computer.</noscript>

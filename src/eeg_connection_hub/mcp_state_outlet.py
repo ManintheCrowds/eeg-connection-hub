@@ -29,6 +29,9 @@ logger = logging.getLogger("eeg_connection_hub.mcp")
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 PASSIVE_BCI_SCHEMA = "eeg-connection-hub.passive-bci-state/v1"
+GATED_MESSAGE = (
+    "The agent outlet is paused from the local page. Derived cue state is withheld until it is resumed."
+)
 NON_CLINICAL_NOTICE = (
     "Personal mindfulness and passive-BCI cues only; not for clinical or diagnostic use."
 )
@@ -338,6 +341,56 @@ class DerivedStateStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._states: dict[str, dict[str, Any]] = {}
+        # Outlet gate: when paused, every read returns an explicit gated/paused status and
+        # no derived cue values, so local agents never act on muted or stale organic state.
+        self._paused = False
+        self._paused_since: float | None = None
+        self._last_read_at: float | None = None
+        self._read_count = 0
+
+    # -------------------------------------------------------------- outlet gate
+
+    def set_paused(self, paused: bool) -> bool:
+        """Pause (mute) or resume the outlet. Returns the new paused state."""
+        if not isinstance(paused, bool):
+            raise TypeError("paused must be a boolean")
+        with self._lock:
+            if paused != self._paused:
+                self._paused = paused
+                self._paused_since = time.time() if paused else None
+            return self._paused
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def _note_read_locked(self) -> None:
+        self._last_read_at = time.time()
+        self._read_count += 1
+
+    def gate_status(self) -> dict[str, Any]:
+        """Read-only outlet status for the local UI (does not count as an agent read)."""
+        with self._lock:
+            return {
+                "paused": self._paused,
+                "gated": self._paused,
+                "paused_since": None if self._paused_since is None else round(self._paused_since, 3),
+                "last_read_at": None if self._last_read_at is None else round(self._last_read_at, 3),
+                "read_count": self._read_count,
+                "streams": len(self._states),
+            }
+
+    def _gated_state_locked(self, stream_id: str) -> dict[str, Any]:
+        return {
+            "schema": PASSIVE_BCI_SCHEMA,
+            "stream_id": stream_id,
+            "gated": True,
+            "paused": True,
+            "status": "paused",
+            "quality": {"status": "paused", "drive_safe": False},
+            "non_clinical_notice": NON_CLINICAL_NOTICE,
+            "message": GATED_MESSAGE,
+        }
 
     def update_from_envelope(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
         """Validate, project, and atomically store a derived snapshot (never blocks DSP)."""
@@ -353,7 +406,13 @@ class DerivedStateStore:
 
     def list_streams(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._note_read_locked()
             items = [self._states[sid] for sid in sorted(self._states)]
+            if self._paused:
+                return [
+                    {"stream_id": s["stream_id"], "gated": True, "paused": True, "status": "paused"}
+                    for s in items
+                ]
         return [
             {
                 "stream_id": s["stream_id"],
@@ -368,11 +427,19 @@ class DerivedStateStore:
 
     def get_state(self, stream_id: str) -> dict[str, Any] | None:
         with self._lock:
+            self._note_read_locked()
             state = self._states.get(stream_id)
-        return copy.deepcopy(state) if state is not None else None
+            if state is None:
+                return None
+            if self._paused:
+                return self._gated_state_locked(stream_id)
+            return copy.deepcopy(state)
 
     def get_all_states(self) -> dict[str, dict[str, Any]]:
         with self._lock:
+            self._note_read_locked()
+            if self._paused:
+                return {sid: self._gated_state_locked(sid) for sid in sorted(self._states)}
             snapshot = list(self._states.items())
         return {sid: copy.deepcopy(state) for sid, state in sorted(snapshot)}
 
@@ -401,6 +468,22 @@ class PassiveBCIMCPServer:
         json.dumps(response, allow_nan=False)
         return response
 
+    def _mark_gated(self, payload: dict[str, Any]) -> None:
+        streams = payload.get("streams")
+        if isinstance(streams, list):
+            gated = bool(streams) and all(isinstance(x, Mapping) and x.get("gated") for x in streams)
+            gated = gated or (not streams and self.store.is_paused())
+        elif isinstance(streams, Mapping):
+            gated = any(isinstance(x, Mapping) and x.get("gated") for x in streams.values())
+            gated = gated or (not streams and self.store.is_paused())
+        else:
+            gated = self.store.is_paused()
+        if gated:
+            payload["gated"] = True
+            payload["paused"] = True
+            payload["status"] = "paused"
+            payload["message"] = GATED_MESSAGE
+
     def _select_states(self, stream_id: str | None) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
         if stream_id is None:
             return self.store.get_all_states(), None
@@ -426,10 +509,11 @@ class PassiveBCIMCPServer:
         if name == "list_streams":
             if args:
                 return self._error(req_id, -32602, "list_streams accepts no arguments")
-            payload: dict[str, Any] = {
+            payload = {
                 "streams": self.store.list_streams(),
                 "non_clinical_notice": NON_CLINICAL_NOTICE,
             }
+            self._mark_gated(payload)
         else:
             unexpected = set(args) - {"stream_id"}
             if unexpected:
@@ -442,11 +526,19 @@ class PassiveBCIMCPServer:
             selected, err = self._select_states(stream_id.strip() if isinstance(stream_id, str) else None)
             if err is not None or selected is None:
                 return self._error(req_id, -32602, err or "stream not found")
+            # Decide from the snapshot itself so a concurrent pause/resume cannot mix states.
+            paused = any(bool(s.get("gated")) for s in selected.values())
 
             if name == "get_passive_bci_state":
                 payload = {
                     "schema": PASSIVE_BCI_SCHEMA,
                     "streams": selected,
+                    "non_clinical_notice": NON_CLINICAL_NOTICE,
+                }
+            elif paused:
+                # Fail closed: while the outlet is paused, serve only the gated status.
+                payload = {
+                    "streams": {sid: dict(s) for sid, s in selected.items()},
                     "non_clinical_notice": NON_CLINICAL_NOTICE,
                 }
             elif name == "get_contact_quality":
@@ -471,6 +563,7 @@ class PassiveBCIMCPServer:
                     },
                     "non_clinical_notice": NON_CLINICAL_NOTICE,
                 }
+            self._mark_gated(payload)
 
         text = self._json_text(payload)
         return self._ok(
@@ -521,12 +614,14 @@ class PassiveBCIMCPServer:
                 "streams": self.store.list_streams(),
                 "non_clinical_notice": NON_CLINICAL_NOTICE,
             }
+            self._mark_gated(payload)
         elif uri == "eeg://state/latest":
             payload = {
                 "schema": PASSIVE_BCI_SCHEMA,
                 "streams": self.store.get_all_states(),
                 "non_clinical_notice": NON_CLINICAL_NOTICE,
             }
+            self._mark_gated(payload)
         elif uri.startswith("eeg://streams/") and uri.endswith("/state"):
             sid = uri[len("eeg://streams/") : -len("/state")]
             if not sid or "/" in sid:
