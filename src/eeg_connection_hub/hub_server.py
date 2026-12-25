@@ -150,6 +150,18 @@ def _is_calibration_path(path: str) -> bool:
     return path == "/calibration" or path.startswith("/calibration/")
 
 
+def _is_mcp_gate_path(path: str) -> bool:
+    return path.rstrip("/") == "/mcp/gate"
+
+
+def _json_content_type(collected: dict[str, list[str]]) -> bool:
+    """True only for exactly one Content-Type header whose media type is application/json."""
+    ctypes = collected.get("content-type", [])
+    if len(ctypes) != 1:
+        return False
+    return ctypes[0].split(";", 1)[0].strip().lower() == "application/json"
+
+
 def _artifact_reason(flags: ArtifactFlags) -> str:
     reasons = [
         name
@@ -259,6 +271,8 @@ class EEGConnectionHub:
         self.session_logger: SessionLogger | None = None
         self._recorded_frames: dict[str, dict[str, Any]] = {}
         self.derived_state_store = DerivedStateStore()
+        # Set while the loopback MCP HTTP outlet is serving; used for read-only UI status.
+        self._mcp_http: LoopbackMCPHTTPServer | None = None
         if config.log_sessions:
             self.session_logger = SessionLogger(
                 config.log_dir or None,
@@ -275,10 +289,35 @@ class EEGConnectionHub:
             "allow_lan": self.config.allow_lan,
             "raw_eeg_enabled": self.config.enable_raw_eeg,
             "auth_required": token_required(self.config),
+            "mcp": self.mcp_status(),
         }
 
     def catalog_payload(self) -> dict[str, Any]:
         return {"streams": self.registry.catalog()}
+
+    def mcp_status(self) -> dict[str, Any]:
+        """Read-only status of the passive-BCI agent (MCP) outlet for the local UI."""
+        enabled = self.config.mcp_port > 0
+        gate = self.derived_state_store.gate_status()
+        active = 0
+        server = self._mcp_http
+        if enabled and server is not None:
+            try:
+                active = int(server.active_connections)
+            except (AttributeError, RuntimeError):
+                active = 0
+        return {
+            "enabled": enabled,
+            "bind": "127.0.0.1" if enabled else None,
+            "port": self.config.mcp_port if enabled else None,
+            "read_only": True,
+            "active_connections": active,
+            "last_read_at": gate["last_read_at"],
+            "read_count": gate["read_count"],
+            "paused": gate["paused"],
+            "gated": gate["gated"],
+            "paused_since": gate["paused_since"],
+        }
 
     def _attach_raw_if_enabled(self, features: dict[str, Any], buf: np.ndarray | None) -> dict[str, Any]:
         if not self.config.enable_raw_eeg or buf is None or buf.size == 0:
@@ -881,6 +920,10 @@ class EEGConnectionHub:
                 await self._handle_calibration(reader, writer, method, raw_path, query, collected)
                 return
 
+            if _is_mcp_gate_path(unquote(raw_path)) or _is_mcp_gate_path(raw_path):
+                await self._handle_mcp_gate(reader, writer, method, raw_path, collected)
+                return
+
             if method != "GET":
                 await self._send_json(
                     writer, HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"}
@@ -950,6 +993,15 @@ class EEGConnectionHub:
             if err is not None:
                 await self._send_json(writer, err[0], {"error": err[1]})
                 return
+            # Browser "simple" cross-site POSTs cannot set application/json, so requiring it
+            # blocks form-based cross-site calibration changes.
+            if not _json_content_type(collected):
+                await self._send_json(
+                    writer,
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": "Content-Type: application/json required"},
+                )
+                return
             data: dict[str, Any] = {}
             if body:
                 try:
@@ -1007,6 +1059,63 @@ class EEGConnectionHub:
             return
 
         await self._send_json(writer, HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method not allowed"})
+
+    async def _handle_mcp_gate(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        method: str,
+        raw_path: str,
+        collected: dict[str, list[str]],
+    ) -> None:
+        """GET /mcp/gate: outlet status. POST /mcp/gate {"paused": bool}: pause/resume outlet.
+
+        Same guards as /calibration/*: token or UI cookie (checked by the caller), loopback
+        peer only, and JSON Content-Type on POST. The MCP outlet itself stays read-only.
+        """
+        if not is_loopback_peer(writer.get_extra_info("peername")):
+            await self._send_json(
+                writer, HTTPStatus.FORBIDDEN, {"error": "agent outlet controls are loopback-only"}
+            )
+            return
+        route = unquote(raw_path).rstrip("/") or "/"
+        if route != "/mcp/gate" or method not in ("GET", "POST"):
+            await self._send_json(
+                writer,
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {"error": "method not allowed"},
+                extra_headers=(("Allow", "GET, POST"),),
+            )
+            return
+        if method == "GET":
+            await self._send_json(writer, HTTPStatus.OK, {"mcp": self.mcp_status()})
+            return
+
+        body, err = await self._read_body(reader, collected)
+        if err is not None:
+            await self._send_json(writer, err[0], {"error": err[1]})
+            return
+        if not _json_content_type(collected):
+            await self._send_json(
+                writer,
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {"error": "Content-Type: application/json required"},
+            )
+            return
+        try:
+            data = json.loads(body.decode("utf-8")) if body else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("paused"), bool):
+            await self._send_json(
+                writer, HTTPStatus.BAD_REQUEST, {"error": "JSON object with boolean 'paused' required"}
+            )
+            return
+        if set(data) - {"paused"}:
+            await self._send_json(writer, HTTPStatus.BAD_REQUEST, {"error": "unexpected field(s)"})
+            return
+        self.derived_state_store.set_paused(data["paused"])
+        await self._send_json(writer, HTTPStatus.OK, {"mcp": self.mcp_status()})
 
     async def _read_body(
         self,
@@ -1248,6 +1357,13 @@ class EEGConnectionHub:
                 "ws_port": self.config.ws_port,
                 "auth_required": token_required(self.config),
                 "session_logging": self.session_logger is not None,
+                # Static outlet facts only; live read receipts and pause state come from
+                # the authenticated GET /mcp/gate.
+                "mcp": {
+                    "enabled": self.config.mcp_port > 0,
+                    "bind": "127.0.0.1" if self.config.mcp_port > 0 else None,
+                    "port": self.config.mcp_port if self.config.mcp_port > 0 else None,
+                },
             }
             body = json.dumps(payload).encode("utf-8")
             ctype = "application/json"
@@ -1413,6 +1529,7 @@ class EEGConnectionHub:
                 daemon=True,
             )
             mcp_thread.start()
+            self._mcp_http = mcp_http
             logger.info(
                 "passive-BCI MCP outlet enabled (read-only, loopback-only) http://127.0.0.1:%s/mcp",
                 self.config.mcp_port,
@@ -1441,6 +1558,7 @@ class EEGConnectionHub:
                     )
                     await self.broadcast_loop()
         finally:
+            self._mcp_http = None
             if mcp_http is not None:
                 mcp_http.shutdown()
                 mcp_http.server_close()

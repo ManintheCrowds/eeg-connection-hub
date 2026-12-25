@@ -51,7 +51,9 @@ When `--log-sessions` is set, `/sessions*` serves stored session history on the 
 - **Static shell** — `/`, `/ui/*` and `/ui/config.json` are served from an exact allowlist of
   files bundled in the package. They contain no data and no token, so they load without
   credentials; the `Host` and `Origin` checks still run first. `/ui/config.json` returns only
-  the WebSocket port and two booleans.
+  the WebSocket port, two booleans, and static agent-outlet facts (`mcp`: enabled, loopback
+  bind, port). Live read receipts and the pause state are only on the authenticated
+  `GET /mcp/gate`.
 - **Browser auth cookie** — browsers cannot set an `Authorization` header on a WebSocket, and
   the UI never puts a token in a URL. `POST /auth` (loopback peers only, JSON body
   `{"token": "..."}`) checks the token and sets `eeg_hub_ui=<session id>; Path=/; HttpOnly;
@@ -112,6 +114,17 @@ exposes only derived, non-raw passive-BCI state to local agents:
   Every served connection releases its slot when it finishes, times out, or disconnects.
 - **Async outside the DSP loop** — MCP reads copy an in-memory snapshot protected by a short lock
   and never block or execute inside the `<200 ms` deterministic local DSP path.
+- **Outlet pause gate (hub REST, not MCP)** — `GET /mcp/gate` reports outlet status and
+  `POST /mcp/gate` with JSON `{"paused": true|false}` pauses or resumes the outlet. It uses the
+  same guards as `/calibration/*`: the front-door `Host`/`Origin` checks, the token or UI cookie
+  when auth is active, loopback peers only (HTTP 403 otherwise), and
+  `Content-Type: application/json` on POST (HTTP 415 otherwise). While paused, every MCP tool
+  and resource read returns `gated: true`, `paused: true`, `status: "paused"` and no cue,
+  z-score, band, contact or cue-flag values, so agents never act on muted or stale state. The
+  MCP surface itself gains no mutating tool. Read receipts (`last_read_at`, `read_count`) count
+  agent reads only and stay in memory.
+- **Calibration JSON only** — `POST /calibration/start` and `POST /calibration/cancel` require
+  `Content-Type: application/json` (HTTP 415 otherwise), matching `/sessions*`.
 
 ## Raw EEG opt-in
 

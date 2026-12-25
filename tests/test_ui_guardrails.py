@@ -200,7 +200,12 @@ async def test_ui_config_exposes_only_ws_port_and_flags() -> None:
     async with running_hub(cfg):
         _, _, body = await _raw(cfg.http_port, "GET", "/ui/config.json")
         data = json.loads(body)
-        assert data == {"ws_port": cfg.ws_port, "auth_required": True, "session_logging": False}
+        assert data == {
+            "ws_port": cfg.ws_port,
+            "auth_required": True,
+            "session_logging": False,
+            "mcp": {"enabled": False, "bind": None, "port": None},
+        }
 
 
 async def test_ui_content_types_and_head() -> None:
