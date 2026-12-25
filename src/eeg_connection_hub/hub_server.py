@@ -65,6 +65,8 @@ from eeg_connection_hub.session_log import (
 from eeg_connection_hub.stream_mapping import (
     LiveStreamConfig,
     build_channel_mapping,
+    lsl_chunk_has_backward_jitter,
+    lsl_chunk_uses_wall_clock,
     next_resolve_delay,
     validate_lsl_chunk_timestamps,
 )
@@ -73,6 +75,8 @@ from eeg_connection_hub.synthetic import SyntheticInlet, make_synthetic_discover
 from eeg_connection_hub.ui_assets import BROWSER_SECURITY_HEADERS, STATIC_ROUTES, read_asset
 
 logger = logging.getLogger(__name__)
+# Rate limit for debug logs about tolerated backward LSL timestamp jitter.
+TIMESTAMP_JITTER_LOG_INTERVAL_SEC: float = 30.0
 
 MAX_HTTP_HEADER_BYTES = 16 * 1024
 MAX_SESSION_BODY_BYTES = 4096
@@ -237,6 +241,11 @@ class StreamWorker:
     gyro_inlet: Any | None = None
     gyro_stream_info: Any | None = None
     gyro_buf: deque[np.ndarray] = field(default_factory=deque)
+    # Tolerated BLE packet-boundary backward timestamp steps (counted, never an error).
+    timestamp_jitter_events: int = 0
+    timestamp_jitter_logged_at: float | None = None
+    # Unix-epoch timestamp fallback is logged once per stream.
+    unix_epoch_fallback_logged: bool = False
 
 
 class SessionLogStartupError(RuntimeError):
@@ -558,11 +567,31 @@ class EEGConnectionHub:
                 if arr.shape[1] != cfg.channel_count:
                     raise ValueError("LSL chunk width changed after connection")
                 clock_now = float(clock_fn() if callable(clock_fn) else self._local_clock())
+                chunk_timestamps = list(timestamps)
+                wall_now = time.time()
                 validate_lsl_chunk_timestamps(
-                    list(timestamps),
+                    chunk_timestamps,
                     sample_count=arr.shape[0],
                     now=clock_now,
+                    wall_now=wall_now,
                 )
+                if lsl_chunk_uses_wall_clock(chunk_timestamps, now=clock_now, wall_now=wall_now):
+                    if not worker.unix_epoch_fallback_logged:
+                        worker.unix_epoch_fallback_logged = True
+                        logger.info(
+                            "LSL chunk timestamps look like Unix epoch; checking age against wall clock"
+                        )
+                if lsl_chunk_has_backward_jitter(chunk_timestamps):
+                    worker.timestamp_jitter_events += 1
+                    if (
+                        worker.timestamp_jitter_logged_at is None
+                        or now - worker.timestamp_jitter_logged_at >= TIMESTAMP_JITTER_LOG_INTERVAL_SEC
+                    ):
+                        worker.timestamp_jitter_logged_at = now
+                        logger.debug(
+                            "tolerated small backward LSL timestamp jitter (%d chunk(s) so far)",
+                            worker.timestamp_jitter_events,
+                        )
                 mapped = arr[:, cfg.indices]
                 for row in mapped:
                     worker.buf.append(row)

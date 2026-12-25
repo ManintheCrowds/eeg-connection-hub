@@ -64,7 +64,22 @@ All sample timestamps **must** be stamped on the **LSL monotonic clock** (`pylsl
   and `hub_server.py`):**
   - `len(timestamps) == sample_count` and `sample_count > 0`
   - All timestamps finite (`np.isfinite`)
-  - Monotonically non-decreasing (`np.diff(timestamps) >= 0`)
+  - Ordered within a `50 ms` backward-jitter tolerance (`np.diff(timestamps) >= -0.05`,
+    `MAX_TIMESTAMP_BACKWARD_JITTER_SEC = 0.05`). BLE bridges such as BlueMuse deliver
+    `12`-sample packets (`~46.9 ms` at `256 Hz`) and back-calculate per-packet timestamps, which
+    can step backward by a few ms up to about one packet at packet boundaries. Those small
+    backward steps are tolerated and counted (rate-limited debug log), not treated as errors.
+    A backward step larger than `50 ms` is still rejected (`ValueError("LSL sample timestamps must be ordered")`).
+  - Staleness and future skew use the newest timestamp in the chunk (`max(timestamps)`), so a
+    tiny trailing backward jitter does not misreport staleness.
+  - **Unix-epoch fallback:** If the reference LSL clock is monotonic uptime (`now < 1e9`) and the
+    chunk timestamps look like Unix epoch seconds (`latest > 1e9` and closer to `time.time()`
+    than to `now`), the hub checks the `1.0 s` stale and `0.25 s` future limits against
+    `time.time()` instead. This lets sources that stamp wall-clock time (for example BlueMuse's
+    default) work without reconfiguration. Genuinely stale or future wall-clock chunks, backward
+    steps `> 50 ms`, non-finite values, and count mismatches are still rejected. The fallback is
+    logged once per stream. Without a wall-clock reference, Unix-epoch timestamps against an LSL
+    monotonic clock are still rejected as future.
   - **Future-skew rejection (`> 0.25 s`):** Chunks with `latest - local_clock() > 0.25`
     (`MAX_TIMESTAMP_FUTURE_SKEW_SEC = 0.25`) are rejected (`ValueError("future LSL sample timestamps")`).
   - **Stale-sample rejection (`> 1.0 s`):** Chunks with `local_clock() - latest > 1.0`
