@@ -37,7 +37,7 @@ eeg-hub-mcp = "eeg_connection_hub.mcp_state_outlet:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-eeg_connection_hub = ["schema_files/*.json", "ui/*.html", "ui/*.js", "ui/*.css", "ui/vendor/*"]
+eeg_connection_hub = ["schema_files/*.json", "ui/*.html", "ui/*.js", "ui/*.css", "ui/*.svg", "ui/vendor/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

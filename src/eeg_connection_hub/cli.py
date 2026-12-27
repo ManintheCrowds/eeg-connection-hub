@@ -155,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         metavar="PATH",
         help="Directory for the session log database (default: $XDG_STATE_HOME/eeg-connection-hub/sessions, "
-        "or ~/.local/state/... on POSIX; %LOCALAPPDATA%\\eeg-connection-hub\\sessions on Windows). "
+        "or ~/.local/state/... on POSIX; %%LOCALAPPDATA%%\\eeg-connection-hub\\sessions on Windows). "
         "Keep it outside repos and cloud-synced folders.",
     )
     parser.add_argument(
