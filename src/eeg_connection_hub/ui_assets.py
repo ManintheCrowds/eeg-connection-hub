@@ -36,6 +36,10 @@ STATIC_ROUTES: dict[str, tuple[str, str]] = {
     "/ui/app.css": ("app.css", "text/css; charset=utf-8"),
     "/ui/vendor/uPlot.iife.min.js": ("vendor/uPlot.iife.min.js", "text/javascript; charset=utf-8"),
     "/ui/vendor/uPlot.min.css": ("vendor/uPlot.min.css", "text/css; charset=utf-8"),
+    # Browsers request /favicon.ico on their own even without a <link rel="icon">.
+    # Serve the bundled SVG there (and at its own name) so neither request 404s.
+    "/favicon.ico": ("favicon.svg", "image/svg+xml"),
+    "/ui/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 
 STATIC_FILES: tuple[str, ...] = tuple(sorted({name for name, _ in STATIC_ROUTES.values()}))
